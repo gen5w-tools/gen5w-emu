@@ -1,0 +1,10 @@
+.DS_Store
+.idea/
+*.iml
+__pycache__/
+/.build/
+/supervisor/.build/
+/supervisor/.swiftpm/
+/config-temp/
+/config.log
+/private/

@@ -1,0 +1,137 @@
+{
+  "framebuffer_hex": "00000000000000000000000000000000406f6db40000000000000000000000007f07cf02000000007f07cf0200100001000021a0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000090020001000000c003000020041100000000000000000000000000000000000000000000000000000000000000000000000000000000c0000000000000000000000004998288880000000000000000000000000000000000000000000000000040030001000000001e00000000000000000000000000000000000000000000",
+  "schema_version": 1,
+  "observation": "staged job, before START",
+  "address_space": 0,
+  "head_va": "0xb3f55000",
+  "affinity": "0x2",
+  "config": "0x87b00",
+  "applied_as0": [
+    "0xfe460000",
+    "0x1",
+    "0x888d8f88",
+    "0x4c8d",
+    "0x42000006",
+    "0x0"
+  ],
+  "walks": [
+    {
+      "va": "0xb3f55000",
+      "pa": "0x1fe41b000",
+      "entries": [
+        {
+          "level": 0,
+          "pte_pa": "0x1fe460000",
+          "entry": "0x1fe45a403"
+        },
+        {
+          "level": 1,
+          "pte_pa": "0x1fe45a010",
+          "entry": "0x1fe45e403"
+        },
+        {
+          "level": 2,
+          "pte_pa": "0x1fe45ecf8",
+          "entry": "0x1fe425403"
+        },
+        {
+          "level": 3,
+          "pte_pa": "0x1fe425aa8",
+          "entry": "0x400001fe41b443"
+        }
+      ]
+    },
+    {
+      "va": "0xb3f54e00",
+      "pa": "0x1fe42be00",
+      "entries": [
+        {
+          "level": 0,
+          "pte_pa": "0x1fe460000",
+          "entry": "0x1fe45a403"
+        },
+        {
+          "level": 1,
+          "pte_pa": "0x1fe45a010",
+          "entry": "0x1fe45e403"
+        },
+        {
+          "level": 2,
+          "pte_pa": "0x1fe45ecf8",
+          "entry": "0x1fe425403"
+        },
+        {
+          "level": 3,
+          "pte_pa": "0x1fe425aa0",
+          "entry": "0x400001fe42b443"
+        }
+      ]
+    }
+  ],
+  "header_hex": "00000000000000000000000000000000130001000000000000000000000000000000000077002c00034ef5b30000000000000000000000000000000000000000",
+  "header_sha256": "bf7b66156e9cf6efa962d38d6f65ec8fa0fd68c2915119d464a4f9d962b5d122",
+  "decoded_header": {
+    "exception_status": "0x0",
+    "first_incomplete_task": 0,
+    "fault_pointer": "0x0",
+    "descriptor_64bit": true,
+    "type": 9,
+    "type_name": "fragment",
+    "barrier": false,
+    "index": 1,
+    "dependencies": [
+      0,
+      0
+    ],
+    "next_job": "0x0",
+    "fragment": {
+      "tile_min": [
+        0,
+        0
+      ],
+      "tile_max": [
+        119,
+        44
+      ],
+      "framebuffer_tagged": "0xb3f54e03",
+      "framebuffer_va": "0xb3f54e00",
+      "multiple_framebuffer": true
+    }
+  },
+  "guest_memory_modified": false,
+  "gpu_execution": false,
+  "rendering": false,
+  "slot": 0,
+  "memory_pages": [
+    {
+      "pa": "0x1fe41b000",
+      "file": "gpu-job-memory/01fe41b000.bin",
+      "sha256": "c155256a7d3d4c538d4acc14b4fa88be9cb3098bac059385aca7b45ff05210b6"
+    },
+    {
+      "pa": "0x1fe425000",
+      "file": "gpu-job-memory/01fe425000.bin",
+      "sha256": "0c8f89da62c346a8becf37c6332b7e154dae87b7f18def6e83ab8dad47f02b40"
+    },
+    {
+      "pa": "0x1fe42b000",
+      "file": "gpu-job-memory/01fe42b000.bin",
+      "sha256": "384c85f79a8f2ede7a6c887be9f94b059c864dae3242f8ef35f7604f8300e3b9"
+    },
+    {
+      "pa": "0x1fe45a000",
+      "file": "gpu-job-memory/01fe45a000.bin",
+      "sha256": "cdd1df47d51692eac4160cc06e6deda22732279714122c8dc669a2c36579e651"
+    },
+    {
+      "pa": "0x1fe45e000",
+      "file": "gpu-job-memory/01fe45e000.bin",
+      "sha256": "117cb128d7a62ed24c3228aa133cf3b86fd5daf981ebfc482e3f0a43688fc0fd"
+    },
+    {
+      "pa": "0x1fe460000",
+      "file": "gpu-job-memory/01fe460000.bin",
+      "sha256": "3794014c024bbd7fc912214affa1830667c9300d5e49aaab50d000cb82664c89"
+    }
+  ]
+}

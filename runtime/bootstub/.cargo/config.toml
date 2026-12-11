@@ -1,0 +1,11 @@
+[build]
+target = "armv7r-none-eabi"
+
+[target.armv7r-none-eabi]
+rustflags = [
+  "-C", "target-cpu=cortex-r5",
+  "-C", "relocation-model=static",
+  "-C", "code-model=small",
+  "-C", "link-arg=-Tlink.x",
+  "-C", "link-arg=--gc-sections",
+]

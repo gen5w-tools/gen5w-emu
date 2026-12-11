@@ -1,0 +1,95 @@
+// swift-tools-version: 6.2
+import Foundation
+import PackageDescription
+
+func commandOutput(_ arguments: [String]) -> String? {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    process.arguments = arguments
+    let output = Pipe()
+    process.standardOutput = output
+    process.standardError = FileHandle.nullDevice
+    do {
+        try process.run()
+        process.waitUntilExit()
+    } catch {
+        return nil
+    }
+    guard process.terminationStatus == 0 else { return nil }
+    let result = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    return result.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+let usbCFlags: [String]
+let usbLinkerFlags: [String]
+#if os(macOS)
+let usbPackages = ["libusb-1.0", "libusbredirhost", "libusbredirparser-0.5"]
+if let includes = commandOutput(["pkg-config", "--cflags-only-I"] + usbPackages),
+   let libraries = commandOutput(["pkg-config", "--libs-only-L"] + usbPackages) {
+    usbCFlags = includes.split(separator: " ").map(String.init)
+    usbLinkerFlags = libraries.split(separator: " ").map(String.init)
+} else if let prefix = commandOutput(["brew", "--prefix"]), !prefix.isEmpty {
+    usbCFlags = ["-I\(prefix)/include", "-I\(prefix)/include/libusb-1.0"]
+    usbLinkerFlags = ["-L\(prefix)/lib"]
+} else {
+    // Also support system installations and compiler/linker default search paths.
+    usbCFlags = []
+    usbLinkerFlags = []
+}
+#else
+usbCFlags = []
+usbLinkerFlags = []
+#endif
+
+var products: [Product] = [.library(name: "Gen5WCore", targets: ["Gen5WCore"])]
+var dependencies: [Package.Dependency] = [
+    .package(url: "https://github.com/apple/swift-crypto.git", exact: "4.5.2"),
+]
+var targets: [Target] = [
+    .target(name: "Gen5WControl"),
+    .target(name: "CFirmware", linkerSettings: [
+        .linkedLibrary("archive"),
+        .linkedLibrary("crypto", .when(platforms: [.linux])),
+    ]),
+    .target(name: "CUSBRedir", cSettings: [
+        .unsafeFlags(usbCFlags, .when(platforms: [.macOS])),
+        .unsafeFlags(["-I/usr/include/libusb-1.0"], .when(platforms: [.linux])),
+    ], linkerSettings: [
+        .linkedLibrary("usbredirparser"),
+        .linkedLibrary("usbredirhost"),
+        .linkedLibrary("usb-1.0"),
+        .unsafeFlags(usbLinkerFlags, .when(platforms: [.macOS])),
+    ]),
+    .target(name: "Gen5WCore", dependencies: [
+        "Gen5WControl", "CFirmware", "CUSBRedir",
+        .product(name: "Crypto", package: "swift-crypto"),
+        .product(name: "CryptoExtras", package: "swift-crypto"),
+    ]),
+    .testTarget(name: "Gen5WCoreTests", dependencies: ["Gen5WCore", "Gen5WControl"]),
+]
+
+#if os(macOS)
+products += [
+    .executable(name: "gen5w", targets: ["Gen5W"]),
+    .executable(name: "Gen5WDesktop", targets: ["Gen5WDesktop"]),
+]
+dependencies.append(.package(url: "https://github.com/Lakr233/libghostty-spm.git", exact: "2.2.2026112201"))
+targets += [
+    .executableTarget(name: "Gen5W", dependencies: ["Gen5WControl"]),
+    .executableTarget(name: "Gen5WDesktop", dependencies: [
+        "Gen5WControl", "Gen5WCore",
+        .product(name: "GhosttyTerminal", package: "libghostty-spm"),
+    ]),
+    .testTarget(name: "Gen5WDesktopTests", dependencies: ["Gen5WDesktop", "Gen5WControl", "Gen5WCore"]),
+]
+#elseif os(Linux)
+products.append(.executable(name: "gen5w", targets: ["Gen5WLinux"]))
+dependencies.append(.package(url: "https://github.com/jpsim/Yams.git", exact: "6.2.2"))
+targets += [
+    .target(name: "CLinux"),
+    .executableTarget(name: "Gen5WLinux", dependencies: ["CLinux", "Gen5WControl", "Gen5WCore", "Yams"]),
+]
+#endif
+
+let package = Package(name: "Gen5W", platforms: [.macOS(.v13)],
+                      products: products, dependencies: dependencies, targets: targets)

@@ -1,0 +1,27 @@
+[package]
+name = "gen5w-r5-bootstub"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+license = "GPL-2.0-or-later"
+
+[[bin]]
+name = "gen5w-r5-bootstub"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true
+overflow-checks = true

@@ -1,0 +1,54 @@
+# Paths are resolved relative to this file inside the Linux host or container.
+# Omit rom to use the bundled non-secure Rust boot stub. Secure-boot VMs need
+# an explicit 128 KiB OEM R5 ROM override:
+# rom: bootrom_r5.bin
+cpus: 4
+console_gpio: high
+display_strap: true
+micom: true
+micom_engine_type: 1
+
+# Choose internal or external for the board and vehicle identity below.
+audio_path: "off"
+# audio_inputs: both   # both, i2s, spdif
+# audio_rate: 44100
+# audio_backend: pa    # PulseAudio service, or none for silent DMA
+# microphone_source: "" # default PulseAudio input, or a source name from pactl list short sources
+
+# Optional HIPPO receiver on Android's ttyTCC3 (UART3). Position advances
+# once per virtual second along course when speed_kmh is nonzero.
+# gps:
+#   enabled: true
+#   latitude: 37.5665
+#   longitude: 126.9780
+#   altitude: 38.0       # metres above mean sea level
+#   speed_kmh: 0.0
+#   course: 0.0          # degrees clockwise from true north, 0 <= course < 360
+
+# Raw 12-bit board ADC samples. Missing channels use default profile.
+# board_adc:
+#   hw: 2983
+#   main: 2985
+#   bt: 374
+#   lcd: 2821
+
+# MICOM firmware is loaded from base image automatically.
+# micom_variant: us/cvev      # Select an alternative variant present in the bundle.
+# micom_diagnostic_peer: true
+# Raw BSP identity bytes for diagnostic peer.
+# micom_vehicle_code: 189
+# micom_country_code: 6
+
+# micom_vehicle_events: vehicle.jsonl
+# micom_adc_sample: 512
+# otp_seed: OTP.bin
+
+debugger: false
+start_paused: false
+pause_tzc_violation: false
+vnc: false
+# Host-side block caching: guest reads populate the writable overlay, so
+# repeated boots fault the hot set from the overlay instead of re-reading
+# the backing image. Defaults on; set false to keep the overlay
+# strictly write-allocated.
+# copy_on_read: true

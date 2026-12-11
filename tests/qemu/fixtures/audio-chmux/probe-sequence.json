@@ -1,0 +1,410 @@
+{
+  "classification": "diagnostic policy",
+  "source_semantics_classification": "OSS-derived",
+  "protocol": "For id 0..6: read old first, write (old & ~mask) | ((1 << port) << pos) if port <= maximum; otherwise write old & ~mask. id >6 skips MMIO. No independent initial write. Read faults before write at DAI id0.",
+  "protocols": [
+    {
+      "helper": "dai",
+      "id": 0,
+      "offset": "0x5c",
+      "pos": 0,
+      "mask": "0xf",
+      "max_port": 3,
+      "port": 1,
+      "setbits": "0x2"
+    },
+    {
+      "helper": "dai",
+      "id": 1,
+      "offset": "0x5c",
+      "pos": 8,
+      "mask": "0xf00",
+      "max_port": 3,
+      "port": 99,
+      "setbits": "0x0"
+    },
+    {
+      "helper": "dai",
+      "id": 2,
+      "offset": "0x5c",
+      "pos": 16,
+      "mask": "0xf0000",
+      "max_port": 3,
+      "port": 99,
+      "setbits": "0x0"
+    },
+    {
+      "helper": "dai",
+      "id": 3,
+      "offset": "0x60",
+      "pos": 0,
+      "mask": "0x3f",
+      "max_port": 5,
+      "port": 4,
+      "setbits": "0x10"
+    },
+    {
+      "helper": "dai",
+      "id": 4,
+      "offset": "0x60",
+      "pos": 8,
+      "mask": "0x3f00",
+      "max_port": 5,
+      "port": 99,
+      "setbits": "0x0"
+    },
+    {
+      "helper": "dai",
+      "id": 5,
+      "offset": "0x60",
+      "pos": 16,
+      "mask": "0x3f0000",
+      "max_port": 5,
+      "port": 99,
+      "setbits": "0x0"
+    },
+    {
+      "helper": "dai",
+      "id": 6,
+      "offset": "0x60",
+      "pos": 24,
+      "mask": "0x3f000000",
+      "max_port": 5,
+      "port": 99,
+      "setbits": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 0,
+      "offset": "0x6c",
+      "pos": 0,
+      "mask": "0x7f",
+      "max_port": 6,
+      "port": 99,
+      "setbits": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 1,
+      "offset": "0x6c",
+      "pos": 16,
+      "mask": "0x7f0000",
+      "max_port": 6,
+      "port": 3,
+      "setbits": "0x80000"
+    },
+    {
+      "helper": "spdif",
+      "id": 2,
+      "offset": "0x70",
+      "pos": 0,
+      "mask": "0x7f",
+      "max_port": 6,
+      "port": 2,
+      "setbits": "0x4"
+    },
+    {
+      "helper": "spdif",
+      "id": 3,
+      "offset": "0x8c",
+      "pos": 0,
+      "mask": "0x7f",
+      "max_port": 6,
+      "port": 99,
+      "setbits": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 4,
+      "offset": "0x8c",
+      "pos": 16,
+      "mask": "0x7f0000",
+      "max_port": 6,
+      "port": 99,
+      "setbits": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 5,
+      "offset": "0x90",
+      "pos": 0,
+      "mask": "0x7f",
+      "max_port": 6,
+      "port": 99,
+      "setbits": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 6,
+      "offset": "0x90",
+      "pos": 16,
+      "mask": "0x7f0000",
+      "max_port": 6,
+      "port": 99,
+      "setbits": "0x0"
+    }
+  ],
+  "sequence": [
+    {
+      "helper": "dai",
+      "id": 0,
+      "pc": "0xc0823c74",
+      "kind": "read",
+      "offset": "0x5c",
+      "size": 4,
+      "value": "0x0"
+    },
+    {
+      "helper": "dai",
+      "id": 0,
+      "pc": "0xc0823cc4",
+      "kind": "write",
+      "offset": "0x5c",
+      "size": 4,
+      "value": "0x2"
+    },
+    {
+      "helper": "dai",
+      "id": 1,
+      "pc": "0xc0823c74",
+      "kind": "read",
+      "offset": "0x5c",
+      "size": 4,
+      "value": "0x2"
+    },
+    {
+      "helper": "dai",
+      "id": 1,
+      "pc": "0xc0823cc4",
+      "kind": "write",
+      "offset": "0x5c",
+      "size": 4,
+      "value": "0x2"
+    },
+    {
+      "helper": "dai",
+      "id": 2,
+      "pc": "0xc0823c74",
+      "kind": "read",
+      "offset": "0x5c",
+      "size": 4,
+      "value": "0x2"
+    },
+    {
+      "helper": "dai",
+      "id": 2,
+      "pc": "0xc0823cc4",
+      "kind": "write",
+      "offset": "0x5c",
+      "size": 4,
+      "value": "0x2"
+    },
+    {
+      "helper": "dai",
+      "id": 3,
+      "pc": "0xc0823c74",
+      "kind": "read",
+      "offset": "0x60",
+      "size": 4,
+      "value": "0x0"
+    },
+    {
+      "helper": "dai",
+      "id": 3,
+      "pc": "0xc0823cc4",
+      "kind": "write",
+      "offset": "0x60",
+      "size": 4,
+      "value": "0x10"
+    },
+    {
+      "helper": "dai",
+      "id": 4,
+      "pc": "0xc0823c74",
+      "kind": "read",
+      "offset": "0x60",
+      "size": 4,
+      "value": "0x10"
+    },
+    {
+      "helper": "dai",
+      "id": 4,
+      "pc": "0xc0823cc4",
+      "kind": "write",
+      "offset": "0x60",
+      "size": 4,
+      "value": "0x10"
+    },
+    {
+      "helper": "dai",
+      "id": 5,
+      "pc": "0xc0823c74",
+      "kind": "read",
+      "offset": "0x60",
+      "size": 4,
+      "value": "0x10"
+    },
+    {
+      "helper": "dai",
+      "id": 5,
+      "pc": "0xc0823cc4",
+      "kind": "write",
+      "offset": "0x60",
+      "size": 4,
+      "value": "0x10"
+    },
+    {
+      "helper": "dai",
+      "id": 6,
+      "pc": "0xc0823c74",
+      "kind": "read",
+      "offset": "0x60",
+      "size": 4,
+      "value": "0x10"
+    },
+    {
+      "helper": "dai",
+      "id": 6,
+      "pc": "0xc0823cc4",
+      "kind": "write",
+      "offset": "0x60",
+      "size": 4,
+      "value": "0x10"
+    },
+    {
+      "helper": "spdif",
+      "id": 0,
+      "pc": "0xc0823e18",
+      "kind": "read",
+      "offset": "0x6c",
+      "size": 4,
+      "value": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 0,
+      "pc": "0xc0823e34",
+      "kind": "write",
+      "offset": "0x6c",
+      "size": 4,
+      "value": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 1,
+      "pc": "0xc0823e18",
+      "kind": "read",
+      "offset": "0x6c",
+      "size": 4,
+      "value": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 1,
+      "pc": "0xc0823e34",
+      "kind": "write",
+      "offset": "0x6c",
+      "size": 4,
+      "value": "0x80000"
+    },
+    {
+      "helper": "spdif",
+      "id": 2,
+      "pc": "0xc0823e18",
+      "kind": "read",
+      "offset": "0x70",
+      "size": 4,
+      "value": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 2,
+      "pc": "0xc0823e34",
+      "kind": "write",
+      "offset": "0x70",
+      "size": 4,
+      "value": "0x4"
+    },
+    {
+      "helper": "spdif",
+      "id": 3,
+      "pc": "0xc0823e18",
+      "kind": "read",
+      "offset": "0x8c",
+      "size": 4,
+      "value": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 3,
+      "pc": "0xc0823e34",
+      "kind": "write",
+      "offset": "0x8c",
+      "size": 4,
+      "value": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 4,
+      "pc": "0xc0823e18",
+      "kind": "read",
+      "offset": "0x8c",
+      "size": 4,
+      "value": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 4,
+      "pc": "0xc0823e34",
+      "kind": "write",
+      "offset": "0x8c",
+      "size": 4,
+      "value": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 5,
+      "pc": "0xc0823e18",
+      "kind": "read",
+      "offset": "0x90",
+      "size": 4,
+      "value": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 5,
+      "pc": "0xc0823e34",
+      "kind": "write",
+      "offset": "0x90",
+      "size": 4,
+      "value": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 6,
+      "pc": "0xc0823e18",
+      "kind": "read",
+      "offset": "0x90",
+      "size": 4,
+      "value": "0x0"
+    },
+    {
+      "helper": "spdif",
+      "id": 6,
+      "pc": "0xc0823e34",
+      "kind": "write",
+      "offset": "0x90",
+      "size": 4,
+      "value": "0x0"
+    }
+  ],
+  "complete_touched_set": [
+    "0x5c",
+    "0x60",
+    "0x6c",
+    "0x70",
+    "0x8c",
+    "0x90"
+  ],
+  "CDIF": "TCC803x inline helper is empty and no cdif property is present; +0x64/+0x68 remain holes. These names occur only under the other-generation preprocessor branch."
+}
