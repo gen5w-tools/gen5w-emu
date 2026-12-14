@@ -73,7 +73,19 @@ impl Controller {
     }
 
     fn read(&mut self, offset: usize, data: &mut [u8]) {
-        if offset == 8 {
+        let lock = mailbox(offset).map(|mb| 1u64 << mb);
+        // FLEXCAN holds a single lock: reading a mailbox status register moves
+        // it to that mailbox and releases whichever one was held before, and
+        // reading the timer at offset 8 releases it entirely. The previous code
+        // only ever added bits here, so firmware that read a mailbox and never
+        // read the timer accumulated sixty-four of them: each mailbox it had
+        // read stayed locked and FULL, `receive` skipped it, and once all of
+        // them had been read the controller rejected every frame for good.
+        //
+        // Reading a different status register is what releases the last one, so
+        // the mailbox being read now keeps its FULL code until the firmware
+        // moves on - it must not see EMPTY while it is still taking the frame.
+        if offset == 8 || lock.is_some_and(|bit| bit != self.locked) {
             for mb in 0..64 {
                 if self.locked & (1 << mb) == 0 {
                     continue;
@@ -86,8 +98,13 @@ impl Controller {
             }
             self.locked = 0;
         }
-        if let Some(mb) = mailbox(offset) {
-            self.locked |= 1 << mb;
+        if let Some(bit) = lock {
+            // Hold the lock only while there is a frame here worth keeping. A
+            // status read of an EMPTY (or transmit) mailbox must not lock it:
+            // the firmware polls mailboxes while looking for frames, and a
+            // spurious lock makes receive() skip the very box it wants to fill.
+            let code = (self.get(offset) >> 24) & 15;
+            self.locked = if matches!(code, 2 | 6) { bit } else { 0 };
         }
         data.copy_from_slice(&self.regs[offset..offset + data.len()]);
     }
@@ -312,5 +329,49 @@ mod tests {
         assert_eq!(data, [0xab, 0xcd, 0, 0]);
         can.write(0, 0x32, &1u16.to_be_bytes());
         assert_eq!(can.interrupt(&vectors), None);
+    }
+
+    #[test]
+    fn reading_the_next_mailbox_releases_the_last_one() {
+        let mut can = Can::default();
+        can.write(0, 0x28, &1u32.to_be_bytes());
+        can.write(0, 0x10, &(0x7ffu32 << 18).to_be_bytes());
+        can.write(0, 0x84, &(0x123u32 << 18).to_be_bytes());
+        can.write(0, 0x80, &0x04000000u32.to_be_bytes());
+
+        can.pending.push_back(Frame {
+            unit: 0,
+            id: 0x123,
+            extended: false,
+            data: "abcd".into(),
+        });
+        can.poll();
+        assert_eq!(can.received, 1);
+
+        // The firmware takes the frame, status first. That read has to still
+        // report FULL - a driver that checks the code would drop it otherwise.
+        let mut regs = [0; 8];
+        can.read(0, 0x80, &mut regs);
+        assert_eq!(regs[0] & 0x0f, 2);
+        can.read(0, 0x88, &mut regs);
+
+        // Moving on to the next mailbox is what releases this one. The firmware
+        // never reads the timer at offset 8, so if a status read only added a
+        // lock bit, mailbox 0 would never accept another frame.
+        can.read(0, 0x90, &mut regs);
+
+        // Polling mailbox 0 again, now that it is EMPTY, must leave it free:
+        // holding the lock for a mailbox with no frame in it makes `receive`
+        // skip the very box it wants to fill.
+        can.read(0, 0x80, &mut regs);
+
+        can.pending.push_back(Frame {
+            unit: 0,
+            id: 0x123,
+            extended: false,
+            data: "abcd".into(),
+        });
+        can.poll();
+        assert_eq!(can.received, 2);
     }
 }
