@@ -46,6 +46,11 @@ static MemTxResult subpage_read(void *opaque, hwaddr addr, uint64_t *data,'''),
         original = path.read_text()
         if after in original:
             continue
+        if before == 'MemTxResult memory_region_dispatch_read(MemoryRegion *mr,' and \
+                'memory_region_try_noop_write_u32' in original:
+            continue
+        if name == 'system/physmem.c' and 'memory_region_resolve_u32(' in original:
+            continue
         # Upgrade the callback declaration in an already prepared tree.
         if before == 'struct MemoryRegionOps {\n':
             legacy = '''    /* Optional aligned little-endian 32-bit read using only thread-safe
@@ -106,3 +111,77 @@ io_prepare(hwaddr *out_offset, CPUState *cpu, hwaddr xlat,'''
 ''' + fast_read + '''
     io_check_recompile(cpu, ra);''' + lock, 1)
     path.write_text(updated)
+
+
+def apply_noop_writes(source):
+    root = Path(source)
+
+    def edit(name, before, after):
+        path = root / name
+        original = path.read_text()
+        if after in original:
+            return
+        if original.count(before) != 1:
+            raise RuntimeError(f'no-op MMIO patch anchor changed: {name}')
+        path.write_text(original.replace(before, after, 1))
+
+    edit('include/system/memory.h',
+         '    bool (*try_read_u32)(void *opaque, hwaddr addr, uint32_t *value);',
+         '''    bool (*try_read_u32)(void *opaque, hwaddr addr, uint32_t *value);
+    /* Complete an already-effective write without mutating device state. */
+    bool (*try_noop_write_u32)(void *opaque, hwaddr addr, uint32_t value);''')
+    # Keep the existing read hook anchor intact when the overlay is reapplied.
+    if 'memory_region_try_noop_write_u32(' not in (root / 'include/system/memory.h').read_text():
+        edit('include/system/memory.h', 'MemTxResult memory_region_dispatch_read(MemoryRegion *mr,',
+             '''bool memory_region_try_noop_write_u32(MemoryRegion *mr, hwaddr addr, uint32_t value);
+MemTxResult memory_region_dispatch_read(MemoryRegion *mr,''')
+    edit('system/physmem.c', '''/* Called with the TCG vCPU's RCU read lock held. */
+bool memory_region_try_read_u32(MemoryRegion *mr, hwaddr addr, uint32_t *value)
+{''', '''/* Called with the TCG vCPU's RCU read lock held. */
+static MemoryRegion *memory_region_resolve_u32(MemoryRegion *mr, hwaddr *offset)
+{
+    hwaddr addr = *offset;''')
+    edit('system/physmem.c', '''    return mr->ops && mr->ops->try_read_u32 &&
+           !(addr & 3) && mr->ops->try_read_u32(mr->opaque, addr, value);
+}''', '''    *offset = addr;
+    return mr;
+}
+
+bool memory_region_try_read_u32(MemoryRegion *mr, hwaddr addr, uint32_t *value)
+{
+    mr = memory_region_resolve_u32(mr, &addr);
+    return mr && mr->ops && mr->ops->try_read_u32 &&
+           !(addr & 3) && mr->ops->try_read_u32(mr->opaque, addr, value);
+}
+
+bool memory_region_try_noop_write_u32(MemoryRegion *mr, hwaddr addr, uint32_t value)
+{
+    mr = memory_region_resolve_u32(mr, &addr);
+    return mr && mr->ops && mr->ops->try_noop_write_u32 &&
+           !(addr & 3) && mr->ops->try_noop_write_u32(mr->opaque, addr, value);
+}''')
+    # A four-byte access may straddle two subpage regions.
+    path = root / 'system/physmem.c'
+    original = path.read_text()
+    start = original.index('static MemoryRegion *memory_region_resolve_u32')
+    end = original.index('bool memory_region_try_read_u32', start)
+    body = original[start:end].replace('return false;', 'return NULL;')
+    if body != original[start:end]:
+        path.write_text(original[:start] + body + original[end:])
+
+    edit('accel/tcg/cputlb.c', '''    section = io_prepare(&mr_offset, cpu, full->xlat_section, attrs, addr, ra);
+    mr = section->mr;
+
+    BQL_LOCK_GUARD();
+    return int_st_mmio_leN''', '''    section = iotlb_to_section(cpu, full->xlat_section, attrs);
+    mr_offset = (full->xlat_section & TARGET_PAGE_MASK) + addr;
+    mr = section->mr;
+    if (size == 4 && !(addr & 3) && !icount_enabled() &&
+        !cpu_plugin_mem_cbs_enabled(cpu) &&
+        memory_region_try_noop_write_u32(mr, mr_offset, val_le)) {
+        return val_le >> 32;
+    }
+
+    io_check_recompile(cpu, ra);
+    BQL_LOCK_GUARD();
+    return int_st_mmio_leN''')

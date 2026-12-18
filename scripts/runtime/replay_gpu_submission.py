@@ -84,6 +84,9 @@ def main():
         parser.error('--repeat must be positive')
     capture = args.capture.resolve()
     receipt = json.loads((capture / 'gpu-job.json').read_text())
+    native_capture = receipt.get('schema_version') == 2
+    if native_capture and receipt.get('coverage') != 'submission_accesses':
+        raise ValueError('Replay requires completion/fault coverage of the submission memory accesses')
     pages = {}
     for item in receipt['memory_pages']:
         path = (capture / item['file']).resolve()
@@ -131,7 +134,12 @@ def main():
     check_type = C.CFUNCTYPE(C.c_bool, C.c_void_p, C.c_uint64, C.c_size_t, C.c_bool)
     callback, validator = io_type(io), check_type(check)
     submissions = []
-    if (receipt['decoded_header']['type'] == 9 and
+    if native_capture:
+        # The model captures one job's memory preimages, not a prior submission's
+        # host-resident tiler pipeline. The executor reports missing prerequisites.
+        if not receipt.get('decoded_header'):
+            raise ValueError('Captured submission has no readable job header')
+    elif (receipt['decoded_header']['type'] == 9 and
             any(bytes.fromhex(receipt['framebuffer_hex'])[56:64])):
         producer = receipt.get('latest_tiler_at_fault', receipt.get('latest_tiler_at_completion'))
         if producer is None or producer['applied_as0'] != receipt['applied_as0']:

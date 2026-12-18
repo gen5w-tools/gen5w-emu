@@ -48,4 +48,21 @@ final class USBPassthroughTests: XCTestCase {
             XCTAssertFalse(dev.vidPid.isEmpty)
         }
     }
+
+    #if os(macOS)
+    func testIOKitListDevicesRunsCleanly() {
+        // Registry enumeration includes driver-claimed devices and needs
+        // no entitlement; it must simply run and return sane fields.
+        let devices = IOKitUSBDiscovery.listDevices()
+        for dev in devices {
+            XCTAssertFalse(dev.vidPid.isEmpty)
+            XCTAssertFalse(dev.displayName.isEmpty)
+            if dev.claimedByMacOS {
+                XCTAssertFalse(dev.exclusiveOwner.isEmpty)
+            }
+        }
+        let names = devices.map(\.displayName)
+        XCTAssertEqual(names, names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending })
+    }
+    #endif
 }

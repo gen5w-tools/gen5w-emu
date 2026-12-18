@@ -4,8 +4,12 @@ MacOS supervisor app runs Gen5W QEMU machine as a separate process and
 boots through R5 ROM with stock eMMC boot partitions. It requires macOS 13
 or later and your local firmware and eMMC files. Ordinary non-secure VMs use
 included open-source Rust boot stub; only secure-boot VMs need an OEM R5 ROM.
-QEMU, boot stub, and MICOM companion are bundled inside the app alongside
-ext4 formatter.
+QEMU, the boot stub, the MICOM companion, the ext4 formatter, and the
+`gen5w` supervisor helper are bundled inside the app.
+
+The app, `gen5w vm`, and `gen5w mcp` share the same VM library and running
+instances. Quitting the app leaves VMs running. See the
+[supervisor and MCP setup](../../docs/SUPERVISOR-MCP.md) for CLI and agent configuration.
 
 ## Build and install
 
@@ -201,6 +205,12 @@ on first use. The default is **Off**. Capture works with amplifier off
 and opens host input while Android records from I2S3. Guest PCM
 clock defaults to stock 44100 Hz.
 
+In **VM Settings → Rear Camera**, choose **Static Image** to use a PNG,
+JPEG, or the built-in color bars. Choose **Host Camera** to select a macOS
+camera. The app asks for camera access on the first launch with a live
+source. The VM uses color bars if live video is unavailable. Choose **Off**
+to disable the decoder. Restart the VM to apply changes.
+
 In **VM Settings → GPS**, enable HIPPO receiver to give Android a GPS fix on
 `ttyTCC3` (UART3). Set decimal latitude/longitude, altitude, speed, and course.
 Receiver answers stock HAL's queries and emits GPS fix, UTC, DOP, and
@@ -319,6 +329,61 @@ enumerates on DWC2 and transfers ADB data over USB bulk endpoints. Mac
 ADB client lists the device by its loopback address.
 
 Use `adb disconnect 127.0.0.1:PORT` before saving or restoring VM state.
+
+## Fast Mode
+
+Enable **Fast Mode (A53 and Android)** under **VM Settings → CPU and Memory** before
+starting a VM. Fast Mode is opt-in on Apple Silicon. For a direct QEMU launch,
+add `fast-mode=on` to the `gen5w-tcc803x-v1` machine options and keep
+`-accel tcg,thread=multi`.
+
+After the A53 enters nonsecure AArch32 with the MMU enabled, Fast Mode uses
+optimized QEMU translation for the Linux kernel and Android. Ordinary
+supervisor calls and generic timer reads avoid the global device lock when
+safe. The memory fast path checks QEMU's software TLB before using native
+loads. On LPAE process switches, eligible global kernel translations from
+TTBR1 stay cached. Guest TLB maintenance still invalidates those mappings.
+The translator extends eligible ARM and Thumb blocks through a forward
+conditional branch and shortens indirect branch lookups. QEMU handles page
+walks, MMIO, faults, and restricted exception paths. The guest clock runs
+at its normal rate.
+
+Fast Mode runs linked AArch64 monitor regions, hot ARM and Thumb loops, and
+sampled straight-line ARM and Thumb regions of at least 12 translated guest
+instructions in Apple Hypervisor.framework vCPUs. The Thumb backend includes
+wide modified-immediate and shifted-register arithmetic and logic. ARM and
+Thumb can use paired register transfers and contiguous NEON loads and stores.
+The hardware backend can read and write eligible DDR pages using persistent
+LPAE mirrors keyed by the guest's translation context and ASID. QEMU's MMU and
+dirty tracking govern mapping permissions. QEMU handles MMIO, guest faults,
+exclusive accesses and other unsupported instructions.
+
+A per-vCPU register frame transfers AArch32 state at hardware entry and exit.
+QEMU commits guest state at the boundary and uses the existing snapshot
+format. If Hypervisor.framework is unavailable, the runtime uses the
+Android TCG optimizations.
+
+The build signs the QEMU executable with the hypervisor entitlement, including
+when bundled in the app. Run the owned differential guest against a local
+runtime to verify hardware execution on both sides of the EL3 handoff.
+
+```sh
+python3 tests/qemu/test_fast_el3.py /path/to/qemu/build/qemu-system-aarch64
+python3 tests/qemu/test_fast_el3.py /path/to/qemu/build/qemu-system-aarch64 --benchmark 3
+```
+
+To compare complete stock boots through a firmware-specific UART milestone,
+run the Android benchmark with a VM profile JSON. Each run starts from a
+fresh overlay and records elapsed wall time and QEMU CPU time. With
+`--handoff`, the benchmark also records time from the architectural handoff
+and the number of completed AArch32 HVF slices.
+Supply `--tcg-runtime` with a second copy of the same runtime signed without
+the hypervisor entitlement to measure the optimized TCG path independently.
+
+```sh
+python3 tests/qemu/benchmark_android_boot.py /path/to/gen5w /path/to/qemu/build \
+    /path/to/profile.json --handoff --ready 'on property:sys.boot_completed=1'
+```
 
 ## CPU debugging
 

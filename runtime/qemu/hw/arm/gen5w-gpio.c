@@ -285,20 +285,28 @@ static const MemoryRegionOps gpio_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static bool main_gpio_try_read_u32(void *opaque, hwaddr offset, uint32_t *value)
+{
+    Gen5WGPIO *s = opaque;
+    const uint32_t pin = 1U << 25;
+    *value = qatomic_read(&s->gpio_words[offset / 4]);
+    if (offset == 0x80 && s->gpc25_input &&
+        !(qatomic_read(&s->gpio_words[0x84 / 4]) & pin)) {
+        *value = (*value & ~pin) | (s->gpc25_input == 2 ? pin : 0);
+    }
+    if (offset == 0x40 && s->display_strap &&
+        (*value & (1u << 11)) &&
+        !(qatomic_read(&s->gpio_words[0x44 / 4]) & (1u << 13))) {
+        *value |= 1u << 13;
+    }
+    return true;
+}
+
 static uint64_t main_gpio_read(void *opaque, hwaddr offset, unsigned size)
 {
     Gen5WGPIO *s = opaque;
-    uint32_t value = s->gpio_words[offset / 4];
-    const uint32_t pin = 1U << 25;
-    if (offset == 0x80 && s->gpc25_input && !(s->gpio_words[0x84 / 4] & pin)) {
-        value = (value & ~pin) | (s->gpc25_input == 2 ? pin : 0);
-    }
-    if (offset == 0x40 && s->display_strap &&
-        (value & (1u << 11)) && !(s->gpio_words[0x44 / 4] & (1u << 13))) {
-        /* LK samples MON low before asserting GPB11 boot_ok. Linux then
-         * sees the stock panel's GPB13 factory-check input high. */
-        value |= 1u << 13;
-    }
+    uint32_t value;
+    main_gpio_try_read_u32(s, offset, &value);
     return value;
 }
 
@@ -306,15 +314,17 @@ static void main_gpio_write(void *opaque, hwaddr offset, uint64_t value,
                             unsigned size)
 {
     Gen5WGPIO *s = opaque;
-    s->gpio_words[offset / 4] = value;
+    qatomic_set(&s->gpio_words[offset / 4], value);
     if (offset == 0 || offset == 4) {
         qemu_set_irq(s->micom_request,
-                     !!(s->gpio_words[0] & s->gpio_words[1] & (1u << 22)));
+                     !!(qatomic_read(&s->gpio_words[0]) &
+                        qatomic_read(&s->gpio_words[1]) & (1u << 22)));
     }
 }
 
 static const MemoryRegionOps main_gpio_ops = {
     .read = main_gpio_read, .write = main_gpio_write,
+    .try_read_u32 = main_gpio_try_read_u32,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 4, .max_access_size = 4 },
     .impl = { .min_access_size = 4, .max_access_size = 4 },

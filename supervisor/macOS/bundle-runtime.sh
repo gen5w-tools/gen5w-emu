@@ -172,7 +172,11 @@ for library in "$libraries"/*.dylib; do
 done
 for executable in "$helpers"/*; do
     if [[ -f "$executable" && -x "$executable" ]]; then
-        codesign --force --sign - "$executable"
+        if [[ "$executable" == "$helpers/qemu-system-aarch64" ]]; then
+            codesign --force --sign - --entitlements "$(dirname "$0")/qemu.entitlements.plist" "$executable"
+        else
+            codesign --force --sign - "$executable"
+        fi
     fi
 done
 # The raw ROM is nested code from codesign's perspective even though it is data

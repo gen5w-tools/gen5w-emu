@@ -1,3 +1,4 @@
+import Gen5WService
 import AppKit
 import SwiftUI
 
@@ -43,18 +44,4 @@ final class DesktopDelegate: NSObject, NSApplicationDelegate {
     let appSettings = AppSettingsStore()
     lazy var library = VMLibrary(appSettings: appSettings)
 
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !library.sessions.isEmpty else { return .terminateNow }
-        let alert = NSAlert()
-        alert.messageText = "Power off all running VMs and quit?"
-        alert.informativeText = "Power off is equivalent to removing power from the guest. Shut down from Android first if you have unsaved work."
-        alert.addButton(withTitle: "Power Off and Quit")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
-        Task {
-            let ready = await library.prepareQuit()
-            sender.reply(toApplicationShouldTerminate: ready)
-        }
-        return .terminateLater
-    }
 }

@@ -1,3 +1,4 @@
+import Gen5WService
 import AppKit
 import Darwin
 import Foundation
@@ -268,6 +269,31 @@ import Testing
     #expect(restored[loadIndex + 1] == "android-ready")
 }
 
+@Test func fastModeIsOptInAndUsesTheSameCheckpointConfiguration() throws {
+    let file = URL(fileURLWithPath: "/tmp/test")
+    let files = RuntimeFiles(control: file, logs: file)
+    let encoder = JSONEncoder()
+    let decoder = JSONDecoder()
+    var profile = VMProfile()
+    let configuration = Core.machine(profile).checkpointConfiguration
+
+    var legacy = try #require(JSONSerialization.jsonObject(with: encoder.encode(profile)) as? [String: Any])
+    legacy.removeValue(forKey: "fastMode")
+    profile = try decoder.decode(VMProfile.self, from: JSONSerialization.data(withJSONObject: legacy))
+    #expect(!profile.fastMode)
+    #expect(!Core.arguments(profile, rom: file, otp: file, bootSize: 131_072, overlay: file, files: files)
+        .contains { $0.contains("fast-mode=on") })
+
+    profile.fastMode = true
+    let restored = try decoder.decode(VMProfile.self, from: encoder.encode(profile))
+    #expect(restored.fastMode)
+#if arch(arm64)
+    #expect(Core.arguments(restored, rom: file, otp: file, bootSize: 131_072, overlay: file, files: files)
+        .contains { $0.contains("fast-mode=on") })
+#endif
+    #expect(Core.machine(restored).checkpointConfiguration == configuration)
+}
+
 @Test func gpsConfigurationBuildsUART3ReceiverAndSurvivesLegacyProfiles() throws {
     let file = URL(fileURLWithPath: "/tmp/test")
     let files = RuntimeFiles(control: file, logs: file)
@@ -352,6 +378,39 @@ import Testing
     defer { try? FileManager.default.removeItem(at: root) }
     try SaveStateStore.record(metadata, name: "ready", profile: profile, root: root)
     #expect(try SaveStateStore.read(for: profile.id, root: root)["ready"]?.configuration["ap_cpus"] == "4")
+}
+
+@Test func incompatibleCheckpointCanBeDeletedWithoutRestoreValidation() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("gen5w-delete-state-\(UUID().uuidString)", isDirectory: true)
+    let runtime = root.appendingPathComponent("runtime", isDirectory: true)
+    let metadataRoot = root.appendingPathComponent("state", isDirectory: true)
+    try FileManager.default.createDirectory(at: runtime, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let overlay = root.appendingPathComponent("overlay.qcow2")
+    try Data("overlay".utf8).write(to: overlay)
+    let qemuImg = runtime.appendingPathComponent("qemu-img")
+    try Data("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n".utf8).write(to: qemuImg)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: qemuImg.path)
+
+    var profile = VMProfile()
+    profile.overlay = overlay.path
+    let old = SaveStateMetadata(created: 1, runtimeSHA256: "old-runtime", romSHA256: "old-rom",
+                                configuration: Core.saveStateConfiguration(profile), overlayPath: overlay.path)
+    try SaveStateStore.record(old, name: "old-runtime", profile: profile, root: metadataRoot)
+    try SaveStateStore.record(old, name: "keep", profile: profile, root: metadataRoot)
+
+    // There is deliberately no current qemu-system-aarch64 or boot ROM. Delete
+    // only needs qemu-img and must not assess whether the state can be restored.
+    try Core.deleteSavedState(named: "old-runtime", profile: profile,
+                              runtime: runtime, metadataRoot: metadataRoot)
+
+    let arguments = try String(contentsOf: qemuImg.appendingPathExtension("args"), encoding: .utf8)
+        .split(whereSeparator: \.isNewline).map(String.init)
+    #expect(arguments == ["snapshot", "-d", "old-runtime", overlay.path])
+    let metadata = try SaveStateStore.read(for: profile.id, root: metadataRoot)
+    #expect(metadata["old-runtime"] == nil)
+    #expect(metadata["keep"] != nil)
 }
 
 @Test func usbADBUsesOneLoopbackListenerPerRuntime() {

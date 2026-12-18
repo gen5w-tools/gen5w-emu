@@ -271,13 +271,15 @@ public enum FirmwareBuild {
     }
 
     public static func checkDestination(package: URL, output: URL, diskSize: DiskSize,
-                                        opteeEnabled: Bool, skipNavigationMaps: Bool) throws -> DestinationSpace {
+                                        opteeEnabled: Bool, skipNavigationMaps: Bool,
+                                        available: Int? = nil) throws -> DestinationSpace {
         let update = try Update(package, skipMaps: skipNavigationMaps)
         let disk = try newGPT(layout: opteeEnabled ? .secure : .nonSecure, diskSize: diskSize)
-        return try destinationSpace(output, update: update, disk: disk)
+        return try destinationSpace(output, update: update, disk: disk, available: available)
     }
 
-    private static func destinationSpace(_ output: URL, update: Update, disk: GPT) throws -> DestinationSpace {
+    private static func destinationSpace(_ output: URL, update: Update, disk: GPT,
+                                          available: Int? = nil) throws -> DestinationSpace {
         let fm = FileManager.default
         let parent = output.deletingLastPathComponent()
         guard try parent.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true,
@@ -286,15 +288,29 @@ public enum FirmwareBuild {
         }
         try validateDestination(output)
         let gib = 1024 * 1024 * 1024
-        let fixed = disk.parts["navi"]!.count + 10 * gib
+        // The builder materializes one partition image at a time as a sparse
+        // raw payload: only mkfs metadata is real (inode tables at the default
+        // 16 KiB ratio are ~1/64 of the partition, plus bitmaps and journal),
+        // so size the fixed term at 1/64 of the largest populated partition
+        // plus 6 GiB of headroom for the thin qcow2, MICOM/OTP sidecars and
+        // raw probes. Unpacked update trees stay fully counted through
+        // navigationBytes so large OEM packages remain protected.
+        let fixed = disk.parts["navi"]!.count / 64 + 6 * gib
         guard update.navigationBytes <= (Int.max - fixed - gib) / 2 else {
             throw Failure("Navigation archive size exceeds supported capacity.")
         }
         let required = 2 * update.navigationBytes + fixed
-        guard let available = try fm.attributesOfFileSystem(forPath: parent.path)[.systemFreeSize] as? NSNumber else {
+        // Tests inject available to cover both branches without real gigabytes;
+        // production always measures the destination filesystem.
+        let measured: Int
+        if let available {
+            measured = available
+        } else if let size = try fm.attributesOfFileSystem(forPath: parent.path)[.systemFreeSize] as? NSNumber {
+            measured = size.intValue
+        } else {
             throw Failure("Could not determine free space in the destination folder.")
         }
-        return DestinationSpace(available: available.intValue, required: required)
+        return DestinationSpace(available: measured, required: required)
     }
 
     public enum BootChain: Sendable {
@@ -307,7 +323,8 @@ public enum FirmwareBuild {
                            diskSize: DiskSize, enableOPTEE: Bool = false, sestBackup: URL? = nil,
                            qemu: URL, ext4: Ext4Formatter, bootChain: BootChain = .zeroKey,
                            skipNavigationMaps: Bool = false,
-                           progress: (String) -> Void = { _ in }) throws {
+                           progress: (String) -> Void = { _ in },
+                           availableSpace: Int? = nil) throws {
         let (key, iv) = try credentials(input)
         let update = try Update(package, skipMaps: skipNavigationMaps)
         let manifest = try payloadManifest(update)
@@ -332,7 +349,7 @@ public enum FirmwareBuild {
         }
 
         let disk = try newGPT(layout: optee ? .secure : .nonSecure, diskSize: diskSize)
-        let space = try destinationSpace(output, update: update, disk: disk)
+        let space = try destinationSpace(output, update: update, disk: disk, available: availableSpace)
         let gib = 1024 * 1024 * 1024
         guard space.isSufficient else {
             throw Failure("Choose a destination with at least \((space.required + gib - 1) / gib) GiB free.")
@@ -366,7 +383,11 @@ public enum FirmwareBuild {
         }
         func filesystem(_ name: String, tree: URL? = nil) throws {
             progress("Creating \(name) filesystem")
-            let blocks = try tree == nil ? 16_384 : partition(name).count / 4096
+            // Empty filesystems must span their whole GPT partition. A fixed
+            // 64 MiB image inside a 1 GiB /data (or a multi-GiB upgrade,
+            // oem_data, navi2, ...) leaves the guest with a tiny filesystem
+            // and unusable trailing sectors.
+            let blocks = try partition(name).count / 4096
             try ext4.make(at: payload, label: name, blocks: blocks, tree: tree)
             try installPartition(name)
             try fm.removeItem(at: payload)

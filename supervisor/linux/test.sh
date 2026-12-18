@@ -15,3 +15,7 @@ cargo test --locked --release --manifest-path "$repo/runtime/micom/Cargo.toml"
     python3 -m unittest discover -s tests -p 'test_*.py'
 )
 "$repo/supervisor/linux/smoke.sh"
+camera_test=$(mktemp -d)
+trap 'rm -r "$camera_test"' EXIT
+python3 "$repo/tests/qemu/test_camera.py" "$(command -v qemu-system-aarch64)" "$camera_test/result"
+python3 "$repo/tests/qemu/test_shared_supervisor.py" "$(command -v gen5w)" "$(dirname "$(command -v qemu-system-aarch64)")"

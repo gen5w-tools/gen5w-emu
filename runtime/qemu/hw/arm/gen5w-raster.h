@@ -12,6 +12,7 @@
 typedef struct GPUTriangle {
     int32_t x[3], y[3];
     float u[3], v[3], u2[3], v2[3], reciprocal_w[3];
+    bool front;
 } GPUTriangle;
 typedef struct GPUDraw {
     struct GPUDraw *next;
@@ -20,7 +21,8 @@ typedef struct GPUDraw {
     uint16_t x0, y0, x1, y1;
     uint32_t color;
     uint8_t draw[128], state[64], blend[16];
-    bool stores_only, textured, scalar_preload;
+    bool stores_only, textured, scalar_preload, scalar_preload_first;
+    bool color_disabled;
     int point_x, point_y;
 } GPUDraw;
 typedef struct GPUFrame {
@@ -298,8 +300,9 @@ static bool gpu_fragment_program(GPUExec *e, const GPUDraw *d, GPUFragmentProgra
     if (!pc || (pc & 15) ||
         (preload & ~((127u << 15) | (1u << 13) | (1u << 11) | (1u << 7))) || gpu_u32(d->state + 52) ||
         gpu_u32(d->state + 56) ||
-        (!d->textured && (gpu_u32(d->state + 8) || gpu_u32(d->state + 12) ||
-                         gpu_u32(d->state + 60)))) { return false; }
+        (!d->textured && !d->scalar_preload_first &&
+         (gpu_u32(d->state + 8) || gpu_u32(d->state + 12) ||
+          gpu_u32(d->state + 60)))) { return false; }
     p->uniform_count = (preload >> 15) & 127;
     if (p->uniform_count && !gpu_memory(e, gpu_u64(d->draw + 48), p->uniforms,
                                        p->uniform_count * 8, false)) { return false; }
@@ -487,8 +490,8 @@ static bool gpu_run_fragment_sample(GPUExec *e, const GPUFragmentProgram *progra
                 if (message != 13 || ++messages != 1 ||
                     !as[0].valid || as[0].u != 0xffffffff || !as[1].valid ||
                     ((t.add_bits >> 6) & 3) == 0) { goto done; }
-                /* Alpha compare ALWAYS and disabled depth/stencil were checked
-                 * before entry. ATEST preserves the incoming coverage mask. */
+                /* Fixed-function stencil is evaluated by the rasterizer.
+                 * With unconditional alpha/depth, ATEST preserves coverage. */
                 a = pending = as[0];
             } else if ((t.add_bits & 0xffe00) == 0xca800) {
                 unsigned n = program->export_format ? 4 : 2;
@@ -497,13 +500,16 @@ static bool gpu_run_fragment_sample(GPUExec *e, const GPUFragmentProgram *progra
                     r.fau != 8 || ((t.add_bits >> 3) & 7) != 4 ||
                     ((t.add_bits >> 6) & 7) != 5 ||
                     !as[0].valid || as[0].u != 0xffffffff) { goto done; }
-                uint32_t words[4];
-                for (unsigned k = 0; k < n; k++) {
-                    if (!regs[staging + k].valid || coverage[staging + k]) { goto done; }
-                    words[k] = regs[staging + k].u;
+                /* Blend Off still consumes coverage but has no color export. */
+                if (output) {
+                    uint32_t words[4];
+                    for (unsigned k = 0; k < n; k++) {
+                        if (!regs[staging + k].valid || coverage[staging + k]) { goto done; }
+                        words[k] = regs[staging + k].u;
+                    }
+                    if (!gpu_export_color(words, program->export_format, color)) { goto done; }
+                    memcpy(output, words, n * sizeof(*words));
                 }
-                if (!gpu_export_color(words, program->export_format, color)) { goto done; }
-                memcpy(output, words, n * sizeof(*words));
                 exported = true;
                 /* The ordinary BLEND result register is dead at EOS. */
                 a = bi_value(0);
@@ -659,7 +665,7 @@ static uint32_t gpu_tiler(GPUExec *e, uint64_t head)
         !gpu_memory(e, gpu_u64(draw + 56), state, sizeof(state), false) ||
         !gpu_memory(e, gpu_u64(draw + 56) + 64, blend, sizeof(blend), false) ||
         !gpu_memory(e, gpu_u64(draw + 96), viewport, sizeof(viewport), false)) { return 0x42; }
-    /* One sample, no depth/stencil/alpha rejection or bias, opaque floating-point
+    /* One sample, no depth/alpha rejection or bias, floating-point
      * export with checked fixed-function blending. Synchronous execution satisfies the
      * shader barrier property; barrier instructions remain unsupported. */
     /* Overdraw alpha hints permit hardware elision of redundant blends.
@@ -672,12 +678,28 @@ static uint32_t gpu_tiler(GPUExec *e, uint64_t head)
         gpu_u32(state + 20) || gpu_u32(state + 24) || gpu_u32(state + 28) ||
         (gpu_u32(state + 32) & ~0x30d0ffffu) != (7u << 24) ||
         (gpu_u32(state + 32) & 65535) != 65535 ||
-        (gpu_u32(state + 36) & ~0xc400ffffu) != 0) { return 0x40; }
+        (gpu_u32(state + 36) & ~0xc401ffffu) != 0) { return 0x40; }
+    bool stencil = gpu_u32(state + 36) & (1u << 16);
+    if (stencil && ((gpu_u32(state + 40) | gpu_u32(state + 44)) >> 28)) {
+        return 0x40;
+    }
     e->unsupported_stage = "tiler-blend-configuration";
-    if (!gpu_blend_valid(blend)) { return 0x40; }
+    bool color_disabled = stencil && !gpu_u64(blend) &&
+                          gpu_u64(blend + 8) == 3;
+    if (!color_disabled && !gpu_blend_valid(blend)) { return 0x40; }
     uint32_t preloads = gpu_u32(state + 60);
-    bool textured = preloads || gpu_u32(state + 8) != 0;
+    bool scalar_preload_first = (preloads & 15) == 1;
+    bool textured = !scalar_preload_first && (preloads || gpu_u32(state + 8));
     bool scalar_preload = ((preloads >> 16) & 15) == 1;
+    /* These stencil-only shaders run once to validate their uniform program. */
+    if (color_disabled && (textured || scalar_preload_first)) { return 0x40; }
+    if (scalar_preload_first &&
+        ((preloads & ~(31u << 4)) != 0x201 || gpu_u32(state + 8) ||
+         !(gpu_u32(state + 12) >> 16) || (gpu_u32(state + 12) >> 16) > 32 ||
+         !gpu_u64(draw + 80) || !gpu_u64(draw + 88))) {
+        e->unsupported_stage = "tiler-scalar-preload-configuration";
+        return 0x40;
+    }
     if (textured) {
         e->unsupported_stage = "tiler-texture-preload-configuration";
         /* VAR_TEX uses packed F16 or F32. The second message can instead
@@ -747,7 +769,7 @@ static uint32_t gpu_tiler(GPUExec *e, uint64_t head)
     if (d->x0 > d->x1 || d->y0 > d->y1) { goto fail; }
     BIProgram varying = {0};
     memcpy(varying.draw, draw, 128); memcpy(varying.state, state, 64);
-    unsigned varying_index = (gpu_u32(state + 60) >> 4) & 7;
+    unsigned varying_index = (preloads >> 4) & (scalar_preload_first ? 31 : 7);
     if (textured && !gpu_u32(state + 60)) {
         GPUFragmentProgram *decoded = calloc(1, sizeof(*decoded));
         memcpy(d->draw, draw, 128); memcpy(d->state, state, 64);
@@ -761,7 +783,9 @@ static uint32_t gpu_tiler(GPUExec *e, uint64_t head)
         if (!valid) { result = e->fault_status ? 0x42 : 0x40; goto fail; }
     }
     d->textured = textured; d->varying_index = varying_index;
+    d->color_disabled = color_disabled;
     d->scalar_preload = scalar_preload;
+    d->scalar_preload_first = scalar_preload_first;
     d->varying_index2 = (preloads >> 20) & (scalar_preload ? 31 : 7);
     /* +/-65536 pixels at 8 fractional bits keeps coordinate differences
      * within 27 signed bits and edge products within signed 64-bit range. */
@@ -780,7 +804,7 @@ static uint32_t gpu_tiler(GPUExec *e, uint64_t head)
                 if (c == 1) { t.y[k] = (int32_t)(f * 256); }
                 if (c == 3) { t.reciprocal_w[k] = f; }
             }
-            if (textured) {
+            if (textured || scalar_preload_first) {
                 for (unsigned m = 0; m < (preloads >> 16 ? 2u : 1u); m++) {
                     e->unsupported_stage = "tiler-varying-attribute";
                     uint64_t address; uint32_t format; unsigned extent;
@@ -789,7 +813,7 @@ static uint32_t gpu_tiler(GPUExec *e, uint64_t head)
                                       v, 0, true, &address, &format, &extent)) {
                         result = e->fault_status ? 0x42 : 0x40; goto fail;
                     }
-                    bool scalar = m && scalar_preload;
+                    bool scalar = m ? scalar_preload : scalar_preload_first;
                     if (scalar ? format != (199u << 12) :
                         (format & ~16u) != (207u << 12) &&
                         (format & ~16u) != (175u << 12)) { goto fail; }
@@ -806,6 +830,7 @@ static uint32_t gpu_tiler(GPUExec *e, uint64_t head)
         bool front = (area > 0) == !!(gpu_u32(draw) & 32);
         if (!area || (front && (gpu_u32(draw) & 64)) ||
             (!front && (gpu_u32(draw) & 128))) { continue; }
+        t.front = front;
         if (area < 0) {
             int32_t x = t.x[1], y = t.y[1];
             t.x[1] = t.x[2]; t.y[1] = t.y[2]; t.x[2] = x; t.y[2] = y;
@@ -1209,6 +1234,40 @@ done:
     return ok;
 }
 
+/* The supported draws have unconditional depth tests, so only the stencil
+ * fail and depth pass operations can run. */
+static bool gpu_stencil_sample(uint32_t config, uint8_t write_mask, uint8_t *sample)
+{
+    uint8_t reference = config;
+    uint8_t test_mask = config >> 8;
+    unsigned ref = reference & test_mask, value = *sample & test_mask;
+    bool pass;
+    switch ((config >> 16) & 7) {
+    case 0: pass = false; break;
+    case 1: pass = ref < value; break;
+    case 2: pass = ref == value; break;
+    case 3: pass = ref <= value; break;
+    case 4: pass = ref > value; break;
+    case 5: pass = ref != value; break;
+    case 6: pass = ref >= value; break;
+    default: pass = true; break;
+    }
+    unsigned op = (config >> (pass ? 25 : 19)) & 7;
+    uint8_t updated;
+    switch (op) {
+    case 0: return pass;
+    case 1: updated = reference; break;
+    case 2: updated = 0; break;
+    case 3: updated = ~*sample; break;
+    case 4: updated = *sample + 1; break;
+    case 5: updated = *sample - 1; break;
+    case 6: updated = *sample == 255 ? 255 : *sample + 1; break;
+    default: updated = *sample == 0 ? 0 : *sample - 1; break;
+    }
+    *sample = (*sample & ~write_mask) | (updated & write_mask);
+    return pass;
+}
+
 static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
 {
     uint8_t fb[128], rt[64], ext[64];
@@ -1228,8 +1287,11 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
     e->unsupported_stage = "fragment-missing-tiler-context";
     if (!frame) { return 0x40; }
     e->unsupported_stage = "fragment-framebuffer-configuration";
-    bool stores_only = frame->first != NULL;
-    for (const GPUDraw *d = frame->first; d; d = d->next) { stores_only &= d->stores_only; }
+    bool stores_only = frame->first != NULL, uses_stencil = false;
+    for (const GPUDraw *d = frame->first; d; d = d->next) {
+        stores_only &= d->stores_only;
+        uses_stencil |= (gpu_u32(d->state + 36) & (1u << 16)) != 0;
+    }
     if (stores_only && !(gpu_u32(fb + 48) & (1u << 29))) { return gpu_store_fragment(e, frame, job, fb, tagged); }
     fenv_t host_fp;
     if (feholdexcept(&host_fp)) { gpu_frame_clear(frame); return 0x40; }
@@ -1251,11 +1313,14 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
      * only when a loader refined it; a guest-memory fault leaves the entry
      * copy behind while e already names the active phase. */
     const char *shader_entry_stage = shader.unsupported_stage;
-    uint8_t *image = NULL, *packed = NULL;
+    uint8_t *image = NULL, *packed = NULL, *stencil_image = NULL;
     GPURasterWrite *writes = NULL;
     bool framebuffer_locked = false;
     bool keep_tiler = false;
     uint32_t dims = gpu_u32(fb + 32), flags = gpu_u32(fb + 44), control = gpu_u32(fb + 48);
+    bool stencil_write = control & (1u << 8);
+    uint64_t stencil_base = 0;
+    uint32_t stencil_stride = 0;
     unsigned width = (dims & 65535) + 1, height = (dims >> 16) + 1;
     unsigned x0 = gpu_u32(job + 32) & 4095, y0 = (gpu_u32(job + 32) >> 16) & 4095;
     unsigned x1 = gpu_u32(job + 36) & 4095, y1 = (gpu_u32(job + 36) >> 16) & 4095;
@@ -1275,7 +1340,7 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
         e->unsupported_stage = shader.unsupported_stage = "fragment-frame-shader-mode"; goto done;
     }
     if ((flags & 0x007fe1ffu) || /* single sample, default edge rule */
-        (control & ~((3u << 16) | (1u << 21) | (1u << 28) | (1u << 29) | (3u << 30))) ||
+        (control & ~(0x1ffu | (3u << 16) | (1u << 21) | (1u << 28) | (1u << 29) | (3u << 30))) ||
         !!(tagged & 2) != !!(control & (1u << 21))) {
         e->unsupported_stage = shader.unsupported_stage = "fragment-framebuffer-flags"; goto done;
     }
@@ -1309,9 +1374,11 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
     if (!color_write && (control & (3u << 30))) {
         e->unsupported_stage = "fragment-framebuffer-flags"; goto done;
     }
-    if (control & (3u << 30)) {
+    if (stencil_write || (control & (3u << 30))) {
         if (!(tagged & 2)) { goto done; }
         if (!gpu_memory(e, base + 128, ext, sizeof(ext), false)) { result = 0x42; goto done; }
+    }
+    if (control & (3u << 30)) {
         crc_base = gpu_u64(ext); crc_stride = gpu_u32(ext + 8);
         if (!crc_base || crc_base >= (1ULL << 33) ||
             crc_stride < ((width + 15) / 16) * 8 || (gpu_u32(ext + 12) & (15u << 11)) ||
@@ -1322,6 +1389,34 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
     unsigned block = (format >> 8) & 15;
     uint64_t output = gpu_u64(rt + 32);
     unsigned tile_width = (width + 15) & ~15u;
+    if (stencil_write) {
+        /* Single-sample, clean tile writeback to U-interleaved X24S8.
+         * The unused depth bytes share the word and are preserved. */
+        e->unsupported_stage = "fragment-stencil-target";
+        stencil_base = gpu_u64(ext + 32);
+        stencil_stride = gpu_u32(ext + 40);
+        if ((gpu_u32(ext + 12) & 0x03ff0400u) != 0x00140400u ||
+            ((width | height) & 15) || !stencil_base ||
+            stencil_base >= (1ULL << 33) || stencil_stride < width * 64 ||
+            (uint64_t)(height / 16 - 1) * stencil_stride + width * 64 >
+                (1ULL << 33) - stencil_base) { goto done; }
+        for (unsigned y = y0; y <= y1; y++) {
+            for (unsigned x = x0; x <= x1;) {
+                unsigned end = gpu_tile_run(enabled, &x, x1 + 1, y);
+                if (x == end) { break; }
+                uint64_t va = stencil_base + (uint64_t)y * stencil_stride + x * 1024;
+                if (!gpu_validate_demand_write(e, va, (end - x) * 1024)) {
+                    result = 0x43;
+                    if (e->stop_status && e->stop_status(e->opaque) == 4) {
+                        e->fault_status = 0;
+                        result = 4;
+                    }
+                    goto done;
+                }
+                x = end;
+            }
+        }
+    }
     if (gpu_u32(rt) != (1u << 26)) { goto done; }
     /* An Intersect preload leaves the previous color of empty tiles intact
      * unless the RT requests clean pixel writeback. */
@@ -1346,10 +1441,14 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
     size_t packed_size = rows * row_size;
     size_t crc_row = crc_base ? ((width + 15) / 16) * 8 : 0;
     size_t crc_size = crc_row * ((height + 15) / 16);
+    size_t stencil_offset = (color_write ? packed_size : 0) + crc_size;
+    size_t stencil_size = stencil_write ? image_size : 0;
     /* Account for page boundaries and fragmented runs in a tile map. */
     unsigned run_overhead = write_tiles ? x1 - x0 + 3 : 2;
     unsigned max_writes = rows * (row_size / 4096 + run_overhead) +
-        ((height + 15) / 16) * (crc_row / 4096 + run_overhead), write_count = 0;
+        ((height + 15) / 16) * (crc_row / 4096 + run_overhead) +
+        (stencil_write ? height / 16 * (width * 64 / 4096 + x1 - x0 + 3) : 0);
+    unsigned write_count = 0;
     if (color_write) {
         /* Linear subrectangles retain framebuffer-space coordinates with
          * their own pitch. Validate the actual span and final address. */
@@ -1365,9 +1464,16 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
         for (unsigned c = 0; c < 4; c++) {
             if (((format >> (16 + c * 3)) & 7) > 5) { goto done; }
         }
-        packed = calloc(1, packed_size + crc_size);
+    }
+    if (color_write || stencil_write) {
+        packed = calloc(1, stencil_offset + stencil_size);
         writes = calloc(max_writes, sizeof(*writes));
         if (!packed || !writes) { goto done; }
+    }
+    if (uses_stencil || stencil_write) {
+        stencil_image = malloc((size_t)width * height);
+        if (!stencil_image) { goto done; }
+        memset(stencil_image, control & 255, (size_t)width * height);
     }
     image = malloc(image_size);
     if (!image) { goto done; }
@@ -1420,16 +1526,23 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
         e->unsupported_stage = "fragment-shader-execution";
         uint32_t probe[8] = {0}, output_words[4];
         /* Validate even a fully clipped draw before reporting completion. */
-        if (!gpu_run_fragment_inputs(&shader, program, d->textured ? probe : NULL, d->state, &d->color, output_words, d->textured ? &texture : NULL, 0, 0)) {
+        bool varying_inputs = d->textured || d->scalar_preload_first;
+        const GPUTexture *draw_texture = d->textured ? &texture : NULL;
+        if (!gpu_run_fragment_inputs(&shader, program, varying_inputs ? probe : NULL,
+                                     d->state, &d->color, d->color_disabled ? NULL : output_words,
+                                     draw_texture, 0, 0)) {
             result = shader.fault_status ? 0x42 : 0x40; goto done;
         }
         /* These shaders consume preloaded texels and fixed draw data only.
          * Adjacent pixels with identical texels reuse the same export. */
         bool reuse_export = !program->has_varying && !program->has_filtered_sample;
         bool opaque = (gpu_u32(d->blend + 8) & 3) == 1;
+        uint32_t stencil_control = gpu_u32(d->state + 36);
+        bool stencil_test = stencil_control & (1u << 16);
 #ifdef GEN5W_GPU_METAL
         uint32_t pixels;
-        if (!d->scalar_preload && !texture.r16f && !texture2.r16f &&
+        if (!stencil_test && !d->scalar_preload_first && !d->scalar_preload &&
+            !texture.r16f && !texture2.r16f &&
             (gpu_render_draw(e, d, program, &texture, image, width, first_x, first_y,
                             last_x, last_y, enabled, &samples, &pixels) ||
             gpu_metal_fragment_draw(e, d, program, &texture, output_words, image,
@@ -1446,6 +1559,8 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
         uint32_t last_sample[8] = {0};
         for (unsigned i = 0; i < d->count; i++) {
             const GPUTriangle *t = &d->tri[i];
+            uint32_t stencil_config = gpu_u32(d->state + (t->front ? 40 : 44));
+            uint8_t stencil_mask = stencil_control >> (t->front ? 0 : 8);
             GPURasterBounds bounds = gpu_raster_bounds(t, d, first_x, first_y, last_x, last_y);
             int minx = bounds.x0, miny = bounds.y0, maxx = bounds.x1, maxy = bounds.y1;
             if (minx > maxx || miny > maxy) { continue; }
@@ -1464,8 +1579,12 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
                 int64_t edges[3] = {edge_row[0], edge_row[1], edge_row[2]};
                 for (int x = minx; x <= maxx; x++) {
                     if (edges[0] >= 0 && edges[1] >= 0 && edges[2] >= 0 &&
-                        gpu_tile_enabled(enabled, x / 16, y / 16)) {
-                        if (d->textured) {
+                        gpu_tile_enabled(enabled, x / 16, y / 16) &&
+                        (!stencil_test ||
+                         gpu_stencil_sample(stencil_config, stencil_mask,
+                                            stencil_image + (size_t)y * width + x)) &&
+                        !d->color_disabled) {
+                        if (varying_inputs) {
                             /* Edge functions give barycentrics at sample centers.
                              * Position.w is the reciprocal clip W written by the
                              * vertex stage; interpolate UV/W and divide by 1/W. */
@@ -1493,8 +1612,12 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
                                  * Keep the original channels in this case. */
                                 if (!gpu_texture_nearest(&texture, u, v, &d->color)) { goto done; }
                             } else {
-                                if (!gpu_texture_sample_format(&texture, u, v, sampled,
-                                    preload && !(preload & (1u << 9)))) { goto done; }
+                                if (d->scalar_preload_first) {
+                                    sampled[0] = bi_float_to_half(bi_uint(u));
+                                } else if (!gpu_texture_sample_format(&texture, u, v, sampled,
+                                               preload && !(preload & (1u << 9)))) {
+                                    goto done;
+                                }
                                 if (program->direct_texture_export) {
                                     memcpy(output_words, sampled, sizeof(output_words));
                                     if (opaque && !gpu_export_half(sampled, &d->color)) { goto done; }
@@ -1502,7 +1625,8 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
                                     shader.shader_tuples += program->tuple_count;
                                 } else {
                                     if (!gpu_run_fragment_inputs(&shader, program, sampled,
-                                        d->state, &d->color, output_words, &texture, u, v)) { goto done; }
+                                        d->state, &d->color, output_words,
+                                        draw_texture, u, v)) { goto done; }
                                     if (reuse_export) {
                                         memcpy(last_sample, sampled, sizeof(last_sample));
                                     }
@@ -1520,6 +1644,36 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
                     for (unsigned a = 0; a < 3; a++) { edges[a] += step_x[a]; }
                 }
                 for (unsigned a = 0; a < 3; a++) { edge_row[a] += step_y[a]; }
+            }
+        }
+    }
+    if (stencil_write) {
+        e->unsupported_stage = "fragment-stencil-writeback";
+        size_t stencil_row = width * 64;
+        for (unsigned y = y0; y <= y1; y++) {
+            for (unsigned x = x0; x <= x1;) {
+                unsigned end = gpu_tile_run(enabled, &x, x1 + 1, y);
+                if (x == end) { break; }
+                size_t column = x * 1024, bytes = (end - x) * 1024;
+                size_t offset = stencil_offset + y * stencil_row + column;
+                uint64_t va = stencil_base + (uint64_t)y * stencil_stride + column;
+                if (!gpu_memory(e, va, packed + offset, bytes, false)) {
+                    result = 0x42; goto done;
+                }
+                for (unsigned tile = x; tile < end; tile++) {
+                    uint8_t *dest = packed + offset + (tile - x) * 1024;
+                    for (unsigned sy = 0; sy < 16; sy++) {
+                        for (unsigned sx = 0; sx < 16; sx++) {
+                            dest[gpu_u_order(sx, sy) * 4 + 3] =
+                                stencil_image[(size_t)(y * 16 + sy) * width + tile * 16 + sx];
+                        }
+                    }
+                }
+                if (!gpu_record_raster_write(e, writes, &write_count, max_writes,
+                                             va, offset, bytes)) {
+                    result = 0x43; goto done;
+                }
+                x = end;
             }
         }
     }
@@ -1626,7 +1780,7 @@ done:
         e->unsupported_stage = shader.unsupported_stage;
     }
     free(program); free(texture.pixels); free(texture2.pixels);
-    free(journal.stores); free(image); free(packed); free(writes);
+    free(journal.stores); free(image); free(packed); free(writes); free(stencil_image);
     fesetenv(&host_fp);
     /* Compact subrectangle jobs read the polygon list. Keep the draws for
      * the next subrectangle and any tiler work appended before full render. */

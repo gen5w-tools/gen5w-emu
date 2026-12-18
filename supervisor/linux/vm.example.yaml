@@ -15,6 +15,13 @@ audio_path: "off"
 # audio_backend: pa    # PulseAudio service, or none for silent DMA
 # microphone_source: "" # default PulseAudio input, or a source name from pactl list short sources
 
+# Rear camera defaults to built-in color bars. Choose one source.
+# rear_camera:
+#   source: image        # image, device or off
+#   image: driveway.jpg  # optional PNG/JPEG path relative to this YAML
+# For live capture use source: device and device: /dev/video2.
+# Omit device for /dev/video0.
+
 # Optional HIPPO receiver on Android's ttyTCC3 (UART3). Position advances
 # once per virtual second along course when speed_kmh is nonzero.
 # gps:

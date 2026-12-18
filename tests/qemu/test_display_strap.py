@@ -199,13 +199,25 @@ def main():
                     send_touch(32767, 32767, False)
                     q.command('stop')
 
-                    for phase, x, y in [(1, 0, 0), (2, 1920, 720), (3, 1920, 720)]:
+                    # Simulate IRQ acknowledgement before the guest's threaded
+                    # I2C handler runs. An unread report must not re-latch INTID 35.
+                    assert read(gic + 0x204) & (1 << 3)
+                    write(gic + 0x284, 1 << 3)
+                    q.command('cont')
+                    time.sleep(.08)
+                    q.command('stop')
+                    assert not (read(gic + 0x204) & (1 << 3))
+                    report = transfer(0x200, size=24)
+                    assert report[9] == 1 and report[12] >> 4 == 1
+                    assert struct.unpack_from('<HH', report, 14) == (0, 0)
+
+                    for phase in (2, 3):
                         assert read(gic + 0x204) & (1 << 3)
                         write(gic + 0x284, 1 << 3)
                         report = transfer(0x200, size=24)
                         assert report[9] == 1
                         assert report[12] >> 4 == phase
-                        assert struct.unpack_from('<HH', report, 14) == (x, y)
+                        assert struct.unpack_from('<HH', report, 14) == (1920, 720)
                     assert not (read(gic + 0x204) & (1 << 3))
                     assert transfer(0x200, size=24)[9] == 0
 

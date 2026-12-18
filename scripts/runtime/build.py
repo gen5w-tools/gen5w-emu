@@ -8,6 +8,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from apply_fast_el3 import apply as apply_fast_el3
+from apply_android_fast import apply as apply_android_fast
 from apply_secure_hooks import apply as apply_secure_hooks
 from apply_card_enumeration import apply as apply_card_enumeration
 from apply_stock_card_reads import apply as apply_stock_card_reads
@@ -21,7 +23,8 @@ from apply_emmc_boot_backends import apply as apply_emmc_boot_backends
 from apply_gic_debug_access import apply as apply_gic_debug_access
 from apply_arm_wfe_events import apply as apply_arm_wfe_events
 from apply_arm_tlb_alignment import apply as apply_arm_tlb_alignment
-from apply_timer_polling import apply as apply_timer_polling
+from apply_timer_polling import apply as apply_timer_polling, apply_noop_writes
+from apply_r5_timer_wait import apply as apply_r5_timer_wait
 from apply_uart_dma import apply as apply_uart_dma
 from apply_uart_tx_watch import apply as apply_uart_tx_watch
 from apply_uart_tx_fifo import apply as apply_uart_tx_fifo
@@ -114,9 +117,13 @@ apply_sdhci_dma_phase(src)
 apply_emmc_boot_backends(src)
 apply_gic_debug_access(src)
 apply_arm_wfe_events(src)
+apply_fast_el3(src)
+apply_android_fast(src)
 apply_board_migration(src)
 apply_arm_tlb_alignment(src)
 apply_timer_polling(src)
+apply_noop_writes(src)
+apply_r5_timer_wait(src)
 apply_uart_dma(src)
 apply_uart_tx_watch(src)
 apply_uart_tx_fifo(src)
@@ -182,6 +189,28 @@ endif
 if metal_entry not in meson.read_text():
     with meson.open('a') as f:
         f.write(metal_entry)
+camera_entry = """camera_deps = [
+  dependency('libavcodec', method: 'pkg-config'),
+  dependency('libavutil', method: 'pkg-config'),
+  dependency('libswscale', method: 'pkg-config'),
+]
+camera_sources = files('gen5w-camera.c')
+if host_os == 'darwin'
+  camera_sources += files('gen5w-camera-macos.m')
+  camera_deps += dependency('appleframeworks', modules: [
+    'Foundation', 'AVFoundation', 'CoreMedia', 'CoreVideo',
+  ])
+elif host_os == 'linux'
+  camera_deps += [
+    dependency('libavdevice', method: 'pkg-config'),
+    dependency('libavformat', method: 'pkg-config'),
+  ]
+endif
+arm_ss.add(when: 'CONFIG_GEN5W_TCC803X', if_true: camera_sources + camera_deps)
+"""
+if camera_entry not in meson.read_text():
+    with meson.open('a') as f:
+        f.write(camera_entry)
 arbiter_line = "arm_ss.add(when: 'CONFIG_GEN5W_TCC803X', if_true: files('gen5w-rdma-arbiter.c'))\n"
 if arbiter_line not in meson.read_text():
     with meson.open('a') as f:
@@ -363,6 +392,8 @@ manifest = {'owned_sources_sha256': {p.name: hashlib.sha256(p.read_bytes()).hexd
             'folder_usb_hook_sha256': hashlib.sha256((REPO/'scripts/runtime/apply_folder_usb.py').read_bytes()).hexdigest(),
             'coreaudio_input_hook_sha256': hashlib.sha256((REPO/'scripts/runtime/apply_coreaudio_input.py').read_bytes()).hexdigest(),
             'arm_wfe_events_hook_sha256': hashlib.sha256((REPO/'scripts/runtime/apply_arm_wfe_events.py').read_bytes()).hexdigest(),
+            'fast_el3_hook_sha256': hashlib.sha256((REPO/'scripts/runtime/apply_fast_el3.py').read_bytes()).hexdigest(),
+            'android_fast_hook_sha256': hashlib.sha256((REPO/'scripts/runtime/apply_android_fast.py').read_bytes()).hexdigest(),
             'timer_polling_hook_sha256': hashlib.sha256((REPO/'scripts/runtime/apply_timer_polling.py').read_bytes()).hexdigest(),
             'arm_tlb_alignment_hook_sha256': hashlib.sha256((REPO/'scripts/runtime/apply_arm_tlb_alignment.py').read_bytes()).hexdigest(),
             'arm_tlb_alignment_outputs': {p: hashlib.sha256((src / p).read_bytes()).hexdigest()

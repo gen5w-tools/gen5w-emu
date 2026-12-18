@@ -1,4 +1,7 @@
+import Gen5WRemote
+import Gen5WService
 import AppKit
+import AVFoundation
 import Combine
 import Gen5WControl
 import Gen5WCore
@@ -47,7 +50,8 @@ final class VMSession: ObservableObject {
     @Published var usbSlot: USBMedium?
     @Published var passthroughs: [AttachedPassthrough] = []
     @Published var registers = ""
-    var process: Process?
+    @Published var debugger = false
+    var run: UUID?
     var files: RuntimeFiles?
     var control: RuntimeControl?
     var usbSocketDirs: [URL] = []
@@ -57,7 +61,7 @@ final class VMSession: ObservableObject {
 
     var paused: Bool { ["paused", "prelaunch", "debug", "restore-vm"].contains(status) }
     var ready: Bool {
-        !["Preparing", "Starting", "Powering off", "restore-vm", "inmigrate"].contains(status) && control != nil
+        !["Preparing", "starting", "stopping", "unreachable", "restore-vm", "inmigrate"].contains(status) && control != nil
     }
 }
 
@@ -67,30 +71,23 @@ final class VMLibrary: ObservableObject {
     let usbPassthrough = USBPassthroughManager()
     @Published private(set) var profiles: [VMProfile] = []
     @Published private(set) var sessions: [UUID: VMSession] = [:]
+    @Published private(set) var failures: [UUID: String] = [:]
     @Published private(set) var lastLogs: [UUID: RuntimeFiles] = [:]
     @Published private(set) var savedStates: [UUID: [SavedState]] = [:]
     @Published var error: String?
     @Published private(set) var canEdit = true
-    private var quitting = false
+    private var pendingStarts = Set<UUID>()
+    private let client: SupervisorClient
+    private var subscription: Task<Void, Never>?
     private var savedStateRefreshes: [UUID: UUID] = [:]
     private var settingsObserver: AnyCancellable?
 
-    init(appSettings: AppSettingsStore = AppSettingsStore()) {
+    init(appSettings: AppSettingsStore = AppSettingsStore(), supervisor: SupervisorClient? = nil) {
         self.appSettings = appSettings
-        do {
-            try FileManager.default.createDirectory(at: DesktopPaths.support, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: DesktopPaths.profiles.path) {
-                let data = try Data(contentsOf: DesktopPaths.profiles)
-                profiles = try JSONDecoder().decode([VMProfile].self, from: data)
-                guard Set(profiles.map(\.id)).count == profiles.count else {
-                    throw Failure("The profile library contains duplicate IDs.")
-                }
-            }
-        } catch {
-            profiles = []
-            canEdit = false
-            report("Could not read the profile library. \(error)")
-        }
+        let bundled = DesktopPaths.helpers.appendingPathComponent("gen5w")
+        let sibling = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("gen5w")
+        client = supervisor ?? SupervisorClient(executable: FileManager.default.isExecutableFile(atPath: bundled.path) ? bundled : sibling)
+        subscribe()
         // Observing VMLibrary alone does not forward changes published by its
         // nested AppSettingsStore. Reassess stopped VMs against the new ROM.
         settingsObserver = appSettings.objectWillChange.sink { [weak self] _ in
@@ -116,41 +113,142 @@ final class VMLibrary: ObservableObject {
         startUSBHotplugPoll()
     }
 
+    deinit { subscription?.cancel() }
+
     func save(_ profile: VMProfile) throws {
-        guard canEdit, sessions[profile.id] == nil, !quitting else {
+        guard canEdit, sessions[profile.id] == nil else {
             throw Failure("Power off the VM before editing its profile.")
         }
-        var new = profile
-        new.name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !new.name.isEmpty else { throw Failure("Enter a VM name.") }
-        var updated = profiles
-        if let index = updated.firstIndex(where: { $0.id == new.id }) {
-            updated[index] = new
-        } else {
-            updated.append(new)
-        }
-        try persist(updated)
+        var updated = profile
+        updated.name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let operation: VMOperation = profiles.contains(where: { $0.id == updated.id }) ? .update : .create
+        _ = try client.raw(VMRequest(operation, vm: updated.id.uuidString,
+                                     arguments: ["profile": jsonObject(updated)]))
+        try refreshLibrary()
     }
 
     func remove(_ profile: VMProfile) {
-        guard sessions[profile.id] == nil, canEdit, !quitting else { return }
-        do { try persist(profiles.filter { $0.id != profile.id }) }
-        catch { report(error) }
+        guard sessions[profile.id] == nil, canEdit else { return }
+        do {
+            _ = try client.raw(VMRequest(.delete, vm: profile.id.uuidString))
+            try refreshLibrary()
+        } catch { report(error) }
+    }
+
+    func fork(_ profile: VMProfile, name: String) {
+        let client = self.client
+        Task {
+            do {
+                try await Task.detached {
+                    _ = try client.raw(VMRequest(.fork, vm: profile.id.uuidString, arguments: ["name": name]),
+                                       timeout: 600)
+                }.value
+            } catch { report(error) }
+        }
     }
 
     func resetOTP(_ profile: VMProfile) throws {
-        guard sessions[profile.id] == nil, canEdit, !quitting else {
+        guard sessions[profile.id] == nil, canEdit else {
             throw Failure("Power off the VM before resetting its OTP.")
         }
-        try Core.resetOTP(profile)
+        _ = try client.raw(VMRequest(.resetOTP, vm: profile.id.uuidString))
     }
 
-    private func persist(_ updated: [VMProfile]) throws {
-        try FileManager.default.createDirectory(at: DesktopPaths.support, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(updated).write(to: DesktopPaths.profiles, options: .atomic)
-        profiles = updated
+    private var appliedEpoch: UUID?
+    private var appliedRevision: UInt64 = 0
+
+    private func refreshLibrary() throws {
+        apply(try client.call(VMRequest(.list), as: LibrarySnapshot.self))
+    }
+
+    private func subscribe() {
+        let client = self.client
+        subscription = Task { [weak self] in
+            var previous: LibrarySnapshot?
+            while !Task.isCancelled {
+                do {
+                    let cursor = previous
+                    let snapshot: LibrarySnapshot = try await Task.detached(priority: .utility) {
+                        if let cursor {
+                            return try client.call(VMRequest(.changes, arguments: [
+                                "epoch": cursor.epoch.uuidString, "revision": cursor.revision
+                            ]), timeout: 20)
+                        }
+                        return try client.call(VMRequest(.list))
+                    }.value
+                    guard let self else { return }
+                    self.apply(snapshot)
+                    self.canEdit = true
+                    previous = snapshot
+                } catch {
+                    guard let self else { return }
+                    if self.canEdit { self.report("Could not reach the VM supervisor. \(error)") }
+                    self.canEdit = false
+                    previous = nil
+                    try? await Task.sleep(for: .seconds(1))
+                }
+            }
+        }
+    }
+
+    private func apply(_ snapshot: LibrarySnapshot) {
+        if appliedEpoch == snapshot.epoch && snapshot.revision < appliedRevision { return }
+        appliedEpoch = snapshot.epoch
+        appliedRevision = snapshot.revision
+        let updated = snapshot.vms.map(\.profile)
+        if updated != profiles { profiles = updated }
+        let ids = Set(updated.map(\.id))
+        let inactiveFailures = failures.filter { ids.contains($0.key) }
+        if inactiveFailures != failures { failures = inactiveFailures }
+        for id in Array(sessions.keys) where !ids.contains(id) && !pendingStarts.contains(id) {
+            clearSession(id)
+        }
+        for vm in snapshot.vms where !pendingStarts.contains(vm.profile.id) {
+            apply(vm)
+        }
+    }
+
+    private func apply(_ state: VMStatus) {
+        let id = state.profile.id
+        let failure = state.status == "failed" ? state.error ?? "The VM worker exited." : nil
+        if failures[id] != failure { failures[id] = failure }
+        if let files = state.files, lastLogs[id]?.logs != files.logs || lastLogs[id]?.firmwareMicom != files.firmwareMicom {
+            lastLogs[id] = files
+        }
+        if !state.active {
+            let wasActive = sessions[id] != nil
+            clearSession(id)
+            if wasActive {
+                refreshSavedStates(state.profile)
+                if let error = state.error { report(error) }
+            }
+            return
+        }
+        if let old = sessions[id]?.run, old != state.run { clearSession(id) }
+        let session = sessions[id] ?? VMSession()
+        session.run = state.run
+        let debugger = (state.effectiveProfile ?? state.profile).debugger
+        if session.debugger != debugger { session.debugger = debugger }
+        if let files = state.files, let run = state.run, state.qemuStatus != nil, session.control == nil {
+            session.files = files
+            session.control = RuntimeControl(files, client: client, vm: id, run: run)
+        }
+        if let media = state.usbStorage {
+            if session.usbSlot?.path != media.path || session.usbSlot?.folder != media.folder {
+                session.usbSlot = USBMedium(path: media.path, folder: media.folder)
+            }
+        } else if state.qemuStatus != nil && session.usbSlot != nil {
+            session.usbSlot = nil
+        }
+        let observed = state.active && ["starting", "stopping", "unreachable"].contains(state.status) ? state.status : (state.qemuStatus ?? state.status)
+        if session.status != observed { session.status = observed }
+        if sessions[id] == nil { sessions[id] = session }
+    }
+
+    private func clearSession(_ id: UUID) {
+        guard let session = sessions.removeValue(forKey: id) else { return }
+        for attached in session.passthroughs { attached.server.stop() }
+        for dir in session.usbSocketDirs { try? FileManager.default.removeItem(at: dir) }
     }
 
     func report(_ failure: Any) { error = String(describing: failure) }
@@ -174,7 +272,7 @@ final class VMLibrary: ObservableObject {
     }
 
     func start(_ profile: VMProfile, restore: String? = nil) {
-        guard sessions[profile.id] == nil, !quitting else { return }
+        guard sessions[profile.id] == nil, !pendingStarts.contains(profile.id) else { return }
         guard !profile.machineImage.isEmpty else {
             report("Choose a combined eMMC machine image in VM Settings → Disks before starting this VM.")
             return
@@ -183,96 +281,48 @@ final class VMLibrary: ObservableObject {
             report(appSettings.error ?? "App settings are unavailable.")
             return
         }
-        let bootROM = appSettings.settings.bootROM
-        do {
-            let overlay = try profile.overlayURL()
-            guard !profiles.contains(where: { other in
-                sessions[other.id] != nil && (try? other.overlayURL()) == overlay
-            }) else { throw Failure("Another running VM already owns this eMMC overlay.") }
-        } catch {
-            report(error)
-            return
-        }
         let session = VMSession()
         sessions[profile.id] = session
-        // Resolve remembered connect-at-launch devices now; their redir
-        // servers must listen before QEMU starts. Absent devices are skipped
-        // and the VM boots fine without them.
+        pendingStarts.insert(profile.id)
         let launchUSB = prepareLaunchUSB(profile: profile, session: session)
+        let devices = launchUSB.devices
+        session.passthroughs = launchUSB.attached
+        session.usbSocketDirs = launchUSB.socketDirs
+        let client = self.client
         Task {
+            defer { pendingStarts.remove(profile.id) }
             do {
+                if profile.rearCamera?.source == .device,
+                   Bundle.main.object(forInfoDictionaryKey: "NSCameraUsageDescription") != nil,
+                   AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
+                    _ = await AVCaptureDevice.requestAccess(for: .video)
+                }
                 if profile.microphoneSource != nil { await Microphone.requestAccess() }
-                let (process, files) = try await Task.detached(priority: .userInitiated) {
-                    try Core.launch(profile, bootROM: bootROM, restore: restore, passthrough: launchUSB.devices)
+                let state: VMStatus = try await Task.detached(priority: .userInitiated) {
+                    var arguments: [String: Any] = ["passthrough": try jsonObject(devices)]
+                    arguments["restore"] = restore
+                    return try client.call(VMRequest(.start, vm: profile.id.uuidString, arguments: arguments))
                 }.value
-                session.process = process
-                session.files = files
-                session.control = RuntimeControl(files)
-                session.passthroughs = launchUSB.attached
-                session.usbSocketDirs = launchUSB.socketDirs
-                lastLogs[profile.id] = files
-                session.status = "Starting"
+                session.run = state.run
+                apply(state)
                 for warning in launchUSB.warnings { report(warning) }
-                if quitting { powerOff(session) }
-                await observe(profile, session: session, process: process, files: files)
             } catch {
-                for attached in launchUSB.attached { attached.server.stop() }
-                for dir in launchUSB.socketDirs { try? FileManager.default.removeItem(at: dir) }
-                sessions[profile.id] = nil
+                clearSession(profile.id)
                 report(error)
             }
         }
     }
 
-    private func observe(_ profile: VMProfile, session: VMSession, process: Process, files: RuntimeFiles) async {
-        let deadline = ProcessInfo.processInfo.systemUptime + 15
-        var lastStatus: String?
-        var micomExited = false
-        while process.isRunning {
-            if !micomExited, files.micomProcess?.isRunning == false, session.status != "Powering off" {
-                micomExited = true
-                report("MICOM exited while \(profile.name) was running. See \(files.logs.appendingPathComponent("micom.log").path).")
-            }
-            if session.status != "Powering off", let control = session.control {
-                do {
-                    let status = try await control.status()
-                    lastStatus = status
-                    if session.status != "Powering off", session.status != status { session.status = status }
-                } catch {
-                    if ProcessInfo.processInfo.systemUptime >= deadline, process.isRunning,
-                       session.status != "Powering off" {
-                        session.status = "Control unavailable"
-                    }
-                }
-            }
-            try? await Task.sleep(for: .milliseconds(700))
-        }
-        if let child = files.micomProcess, child.isRunning { child.terminate() }
-        for attached in session.passthroughs { attached.server.stop() }
-        session.passthroughs = []
-        for dir in session.usbSocketDirs { try? FileManager.default.removeItem(at: dir) }
-        session.usbSocketDirs = []
-        session.usbSlot = nil
-        sessions[profile.id] = nil
-        refreshSavedStates(profile)
-        let expected = session.status == "Powering off" && process.terminationStatus == 0
-        if !expected && (process.terminationStatus != 0 || lastStatus == nil) {
-            let detail = (try? Core.tail(files.hostLog, limit: 4096)) ?? ""
-            report("\(profile.name) exited with status \(process.terminationStatus).\n\(detail)\n\(files.hostLog.path)")
-        }
-        try? FileManager.default.removeItem(at: files.control)
-    }
-
     func refreshSavedStates(_ profile: VMProfile) {
         guard sessions[profile.id] == nil, appSettings.canEdit else { return }
-        let runtime = DesktopPaths.runtime
-        let bootROM = appSettings.settings.bootROM
+        let client = self.client
         let refresh = UUID()
         savedStateRefreshes[profile.id] = refresh
         Task {
             do {
                 let states = try await Task.detached(priority: .utility) {
-                    try Core.savedStates(profile, runtime: runtime, bootROM: bootROM)
+                    try client.call(VMRequest(.checkpoint, vm: profile.id.uuidString, arguments: ["action": "list"]),
+                                    as: [SavedState].self)
                 }.value
                 guard sessions[profile.id] == nil, savedStateRefreshes[profile.id] == refresh else { return }
                 savedStates[profile.id] = states
@@ -284,30 +334,39 @@ final class VMLibrary: ObservableObject {
         }
     }
 
-    func powerOff(_ session: VMSession) {
-        guard let control = session.control, let process = session.process,
-              !session.busy, session.status != "Powering off" else { return }
-        let previous = session.status
-        session.status = "Powering off"
+    func removeSavedState(_ profile: VMProfile, named tag: String) {
+        guard sessions[profile.id] == nil, canEdit else { return }
+        let client = self.client
         Task {
-            do { try await control.powerOff() }
-            catch {
-                // During startup QMP may be absent. SIGTERM asks owned QEMU to exit and flush.
-                if process.isRunning { process.terminate() }
-            }
-            let deadline = ProcessInfo.processInfo.systemUptime + 8
-            while process.isRunning, ProcessInfo.processInfo.systemUptime < deadline {
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            if process.isRunning {
-                session.status = previous
-                report("QEMU has not exited. The profile stays locked while it owns the disk.")
-            }
+            do {
+                _ = try await Task.detached(priority: .userInitiated) {
+                    try client.raw(VMRequest(.checkpoint, vm: profile.id.uuidString,
+                                             arguments: ["action": "rm", "name": tag]), timeout: 620)
+                }.value
+                guard sessions[profile.id] == nil else { return }
+                savedStates[profile.id]?.removeAll { $0.name == tag }
+                refreshSavedStates(profile)
+            } catch { report(error) }
+        }
+    }
+
+    func powerOff(_ session: VMSession) {
+        guard let id = sessions.first(where: { $0.value === session })?.key, let run = session.run,
+              !session.busy, session.status != "stopping" else { return }
+        let client = self.client
+        session.busy = true
+        Task {
+            defer { session.busy = false }
+            do {
+                _ = try await Task.detached {
+                    try client.raw(VMRequest(.stop, vm: id.uuidString, run: run))
+                }.value
+            } catch { report(error) }
         }
     }
 
     func perform(_ session: VMSession, action: @escaping @MainActor (RuntimeControl) async throws -> Void) {
-        guard session.ready, !session.busy, let control = session.control, !quitting else { return }
+        guard session.ready, !session.busy, let control = session.control else { return }
         session.busy = true
         Task {
             defer { session.busy = false }
@@ -500,26 +559,13 @@ final class VMLibrary: ObservableObject {
     /// currently attached manual device to the profile's remembered list.
     /// Flags stay off; the user opts into auto behavior in VM Settings.
     func rememberAttachedDevice(session: VMSession) {
-        guard let entry = session.lastManualDevice,
-              let profileID = sessions.first(where: { $0.value === session })?.key,
-              let index = profiles.firstIndex(where: { $0.id == profileID }) else { return }
-        var profile = profiles[index]
-        guard !profile.usbDevices.contains(where: {
-            $0.vendorID == entry.vendorID && $0.productID == entry.productID && $0.serial == entry.serial
-        }) else {
-            report("\(entry.displayName) is already remembered for this VM.")
-            return
-        }
-        profile.usbDevices.append(entry)
-        var updated = profiles
-        updated[index] = profile
+        guard let entry = session.lastManualDevice, let run = session.run,
+              let profileID = sessions.first(where: { $0.value === session })?.key else { return }
         do {
-            try persist(updated)
-        } catch {
-            report(error)
-            return
-        }
-        report("\(entry.displayName) will stay listed under VM Settings → USB. Enable auto-connect there.")
+            _ = try client.raw(VMRequest(.rememberUSB, vm: profileID.uuidString, run: run,
+                                         arguments: ["device": jsonObject(entry)]))
+            try refreshLibrary()
+        } catch { report(error) }
     }
 
     func attachAccessory(_ item: AAAccessoryItem, to session: VMSession,
@@ -594,11 +640,110 @@ final class VMLibrary: ObservableObject {
         }
     }
 
+    /// Attach a device a macOS driver has claimed (visible via IOKit
+    /// enumeration, but neither AccessoryAccess nor libusb can capture it)
+    /// by launching the bundled privileged helper elevated. The helper
+    /// captures the device with .deviceCapture as root — no special
+    /// entitlement or Apple review needed — and serves the same usbredir
+    /// socket QEMU connects to for the other backends.
+    func attachClaimedDevice(_ device: IOKitUSBDeviceInfo, to session: VMSession) {
+        guard let files = session.files else { return }
+        perform(session) { control in
+            let ids = self.nextPassthroughIDs(session: session)
+            let index = session.passthroughNextIndex - 1
+            let socketPath = files.usbRedir(index: index)
+            let pidFile = socketPath + ".helper.pid"
+            let logFile = socketPath + ".helper.log"
+            let releaseFile = socketPath + ".release"
+            let helper = DesktopPaths.helpers.appendingPathComponent("gen5w-usbhelper").path
+            guard FileManager.default.isExecutableFile(atPath: helper) else {
+                throw Failure("Privileged USB helper is missing from this build (gen5w-usbhelper).")
+            }
+            // A crashed helper leaves its socket/pid files behind; remove
+            // them so readiness polling below only sees this launch's files.
+            for stale in [socketPath, pidFile, releaseFile] {
+                try? FileManager.default.removeItem(atPath: stale)
+            }
+            try Self.launchPrivilegedHelper(helper: helper, vidPid: device.vidPid,
+                                            socketPath: socketPath, pidFile: pidFile,
+                                            releaseFile: releaseFile, logFile: logFile)
+            // The pid file is written after the helper's server is listening.
+            let deadline = Date().addingTimeInterval(30)
+            while !(FileManager.default.fileExists(atPath: socketPath)
+                        && FileManager.default.fileExists(atPath: pidFile)) {
+                if Date() > deadline {
+                    let log = (try? String(contentsOf: URL(fileURLWithPath: logFile), encoding: .utf8)) ?? ""
+                    throw Failure("Privileged USB helper did not start. Log: \(log)")
+                }
+                try await Task.sleep(nanoseconds: 200_000_000)
+            }
+            let attachID = UUID()
+            let redir = ProcessUSBRedirSession(
+                socketPath: socketPath, speed: device.speed, deviceDescription: device.displayName,
+                pidFile: pidFile) { [weak self, weak session] message in
+                    Task { @MainActor [weak self, weak session] in
+                        guard let self, let session else { return }
+                        self.handlePassthroughDisconnect(session: session, id: attachID, errorMessage: message)
+                    }
+                }
+            do {
+                let port = self.nextPassthroughPort(for: device.speed.targetBus, session: session)
+                try await control.attachPassthroughUSB(socketPath: socketPath, speed: device.speed,
+                                                        chardevID: ids.chardevID, deviceID: ids.deviceID, port: port)
+                session.passthroughs.append(AttachedPassthrough(
+                    id: attachID, description: device.displayName, backend: "privileged-helper",
+                    server: redir, chardevID: ids.chardevID, deviceID: ids.deviceID,
+                    bus: device.speed.targetBus, port: port,
+                    key: "claimed:\(String(format: "%08x", device.locationID))",
+                    vendorID: device.vendorID, productID: device.productID, serial: device.serial))
+                session.lastManualDevice = USBRememberedDevice(vendorID: device.vendorID, productID: device.productID,
+                                                                displayName: device.displayName)
+            } catch {
+                redir.stop()
+                throw error
+            }
+        }
+    }
+
+    /// Launch the helper elevated. `osascript ... with administrator
+    /// privileges` shows the system admin-auth dialog; the helper itself
+    /// backgrounds (`&`) and logs to `logFile`. Works for local
+    /// ad-hoc/developer-signed builds where SMAppService registration of a
+    /// privileged helper is not available.
+    private static func launchPrivilegedHelper(helper: String, vidPid: String, socketPath: String,
+                                               pidFile: String, releaseFile: String, logFile: String) throws {
+        func shellQuote(_ value: String) -> String {
+            "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+        let parentPID = ProcessInfo.processInfo.processIdentifier
+        let command = "\(shellQuote(helper)) capture --vidpid \(vidPid) --socket \(shellQuote(socketPath)) "
+            + "--pid-file \(shellQuote(pidFile)) --release-file \(shellQuote(releaseFile)) "
+            + "--uid \(getuid()) --parent-pid \(parentPID) </dev/null >>\(shellQuote(logFile)) 2>&1 &"
+        let escaped = command
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let script = "do shell script \"\(escaped)\" with administrator privileges"
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", script]
+        let stderr = Pipe()
+        process.standardError = stderr
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let message = String(data: stderr.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            throw Failure("Privileged helper launch was cancelled or failed. \(message)")
+        }
+    }
+
     func detachPassthrough(from session: VMSession, id: UUID) {
         guard let attached = session.passthroughs.first(where: { $0.id == id }) else { return }
         perform(session) { control in
-            try await control.detachPassthrough(chardevID: attached.chardevID, deviceID: attached.deviceID)
+            // Stop first: sets the session's suppress flag before QMP
+            // detach closes the socket and the backend process exits,
+            // so a user-initiated eject does not report an error popup.
             attached.server.stop()
+            try await control.detachPassthrough(chardevID: attached.chardevID, deviceID: attached.deviceID)
             session.passthroughs.removeAll(where: { $0.id == id })
         }
     }
@@ -630,16 +775,4 @@ final class VMLibrary: ObservableObject {
         }
     }
 
-    func prepareQuit() async -> Bool {
-        quitting = true
-        let deadline = ProcessInfo.processInfo.systemUptime + 20
-        while !sessions.isEmpty, ProcessInfo.processInfo.systemUptime < deadline {
-            for session in sessions.values { powerOff(session) }
-            try? await Task.sleep(for: .milliseconds(200))
-        }
-        if sessions.isEmpty { return true }
-        quitting = false
-        report("A VM is still starting or stopping. Quit again when it has powered off.")
-        return false
-    }
 }

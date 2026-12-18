@@ -1,26 +1,27 @@
+import Gen5WRemote
 import Gen5WCore
 import Foundation
 import Gen5WControl
 
-struct SavedState: Identifiable, Sendable {
-    var name: String
-    var size: Int64
-    var date: Date?
-    var assessment: SaveStateAssessment
+package struct SavedState: Codable, Identifiable, Sendable {
+    package var name: String
+    package var size: Int64
+    package var date: Date?
+    package var assessment: SaveStateAssessment
 
-    var id: String { name }
-    var compatibility: SaveStateCompatibility { assessment.compatibility }
-    var issues: [String] { assessment.issues }
-    var warnings: [String] { assessment.warnings }
+    package var id: String { name }
+    package var compatibility: SaveStateCompatibility { assessment.compatibility }
+    package var issues: [String] { assessment.issues }
+    package var warnings: [String] { assessment.warnings }
 }
 
-enum SaveStateStore {
-    static func metadataURL(for id: UUID, root: URL = DesktopPaths.vmState) -> URL {
+package enum SaveStateStore {
+    package static func metadataURL(for id: UUID, root: URL = DesktopPaths.vmState) -> URL {
         root.appendingPathComponent(id.uuidString, isDirectory: true)
             .appendingPathComponent("SaveStates.json")
     }
 
-    static func read(for id: UUID, root: URL = DesktopPaths.vmState) throws -> [String: SaveStateMetadata] {
+    package static func read(for id: UUID, root: URL = DesktopPaths.vmState) throws -> [String: SaveStateMetadata] {
         let url = metadataURL(for: id, root: root)
         guard FileManager.default.fileExists(atPath: url.path) else { return [:] }
         do {
@@ -30,19 +31,35 @@ enum SaveStateStore {
         }
     }
 
-    static func record(_ metadata: SaveStateMetadata, name: String, profile: VMProfile,
+    package static func record(_ metadata: SaveStateMetadata, name: String, profile: VMProfile,
                        root: URL = DesktopPaths.vmState) throws {
         do {
             var saved = try read(for: profile.id, root: root)
             saved[name] = metadata
-            let url = metadataURL(for: profile.id, root: root)
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            try encoder.encode(saved).write(to: url, options: .atomic)
+            try write(saved, for: profile.id, root: root)
         } catch {
             throw Failure("The state was saved, but its compatibility metadata could not be recorded. \(error)")
         }
+    }
+
+    package static func remove(_ name: String, profile: VMProfile,
+                               root: URL = DesktopPaths.vmState) throws {
+        do {
+            var saved = try read(for: profile.id, root: root)
+            saved.removeValue(forKey: name)
+            try write(saved, for: profile.id, root: root)
+        } catch {
+            throw Failure("The checkpoint was deleted, but its compatibility metadata could not be removed. \(error)")
+        }
+    }
+
+    private static func write(_ saved: [String: SaveStateMetadata], for id: UUID,
+                              root: URL) throws {
+        let url = metadataURL(for: id, root: root)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(saved).write(to: url, options: .atomic)
     }
 }
 
@@ -74,13 +91,13 @@ extension Core {
         "pause_tzc_violation": "Pause on TZC violations",
     ]
 
-    static func saveStateConfiguration(_ profile: VMProfile) -> [String: String] {
+    package static func saveStateConfiguration(_ profile: VMProfile) -> [String: String] {
         machine(profile).checkpointConfiguration
     }
 
-    static func fileSHA256(_ url: URL) throws -> String { try Checkpoint.fileSHA256(url) }
+    package static func fileSHA256(_ url: URL) throws -> String { try Checkpoint.fileSHA256(url) }
 
-    static func saveStateMetadata(_ profile: VMProfile, runtime: URL = DesktopPaths.runtime,
+    package static func saveStateMetadata(_ profile: VMProfile, runtime: URL = DesktopPaths.runtime,
                                   bootROM: String) throws -> SaveStateMetadata {
         SaveStateMetadata(
             schemaVersion: Checkpoint.version,
@@ -93,7 +110,7 @@ extension Core {
         )
     }
 
-    static func assessRestore(_ metadata: SaveStateMetadata?, profile: VMProfile,
+    package static func assessRestore(_ metadata: SaveStateMetadata?, profile: VMProfile,
                               runtimeSHA256: String, romSHA256: String,
                               overlayPath: String? = nil) -> SaveStateAssessment {
         Checkpoint.assess(metadata, runtimeSHA256: runtimeSHA256, romSHA256: romSHA256,
@@ -101,7 +118,7 @@ extension Core {
                           labels: saveStateSettingLabels)
     }
 
-    static func validateRestore(named tag: String, profile: VMProfile,
+    package static func validateRestore(named tag: String, profile: VMProfile,
                                 runtime: URL = DesktopPaths.runtime, bootROM: String,
                                 launched: SaveStateMetadata? = nil) throws {
         let all = try SaveStateStore.read(for: profile.id)
@@ -114,7 +131,7 @@ extension Core {
         }
     }
 
-    static func savedStates(_ profile: VMProfile, runtime: URL = DesktopPaths.runtime,
+    package static func savedStates(_ profile: VMProfile, runtime: URL = DesktopPaths.runtime,
                             bootROM: String) throws -> [SavedState] {
         let overlay = try profile.overlayURL()
         guard FileManager.default.fileExists(atPath: overlay.path) else { return [] }
@@ -144,7 +161,21 @@ extension Core {
         }
     }
 
-    static func validateLaunchRestore(named tag: String, profile: VMProfile,
+    package static func deleteSavedState(named tag: String, profile: VMProfile,
+                                         runtime: URL = DesktopPaths.runtime,
+                                         metadataRoot: URL = DesktopPaths.vmState) throws {
+        try GuestControl.validateSnapshotName(tag)
+        let overlay = try profile.overlayURL()
+        guard FileManager.default.fileExists(atPath: overlay.path) else {
+            throw Failure("The VM's writable overlay does not exist.")
+        }
+        // qemu-img deletes the qcow2 snapshot without loading its VM state, so
+        // an old or incompatible QEMU runtime must not make it undeletable.
+        _ = try runTool(runtime.appendingPathComponent("qemu-img"), ["snapshot", "-d", tag, overlay.path])
+        try SaveStateStore.remove(tag, profile: profile, root: metadataRoot)
+    }
+
+    package static func validateLaunchRestore(named tag: String, profile: VMProfile,
                                       runtime: URL = DesktopPaths.runtime, bootROM: String) throws {
         let states = try savedStates(profile, runtime: runtime, bootROM: bootROM)
         guard let state = states.first(where: { $0.name == tag }) else {

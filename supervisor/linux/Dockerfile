@@ -11,12 +11,13 @@ FROM rust:1.96.1-trixie AS qemu
 ARG BUILD_JOBS=6
 ARG QEMU_VNC=on
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential clang libavcodec-dev libavutil-dev libfdt-dev libglib2.0-dev \
+    build-essential clang libavcodec-dev libavdevice-dev libavformat-dev libavutil-dev libswscale-dev libfdt-dev libglib2.0-dev \
     libjpeg-dev libpixman-1-dev libpulse-dev libusbredirparser-dev llvm meson ninja-build pkgconf python3-venv zlib1g-dev \
     && rustup target add armv7r-none-eabi
 WORKDIR /src
 COPY --from=source /qemu /qemu
 COPY scripts/runtime/build.py scripts/runtime/apply_*.py scripts/runtime/
+COPY scripts/toolchain.py scripts/
 COPY runtime/qemu/ runtime/qemu/
 COPY runtime/bootstub/ runtime/bootstub/
 RUN case "$QEMU_VNC" in on) vnc=--vnc ;; off) vnc=--no-vnc ;; *) exit 2 ;; esac \
@@ -33,6 +34,7 @@ COPY supervisor/Sources/CLinux/ Sources/CLinux/
 COPY supervisor/Sources/CUSBRedir/ Sources/CUSBRedir/
 COPY supervisor/Sources/Gen5WControl/ Sources/Gen5WControl/
 COPY supervisor/Sources/Gen5WCore/ Sources/Gen5WCore/
+COPY supervisor/Sources/Gen5WRemote/ Sources/Gen5WRemote/
 COPY supervisor/Sources/Gen5WLinux/ Sources/Gen5WLinux/
 COPY supervisor/Tests/Gen5WCoreTests/ Tests/Gen5WCoreTests/
 RUN swift test -j "$BUILD_JOBS" \
@@ -54,7 +56,7 @@ RUN cargo test --locked --release --jobs "$BUILD_JOBS" \
 
 FROM debian:trixie-slim AS host-runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    e2fsprogs libarchive13t64 libavcodec61 libavutil59 libfdt1 libglib2.0-0t64 \
+    e2fsprogs libarchive13t64 libavcodec61 libavdevice61 libavformat61 libavutil59 libswscale8 libfdt1 libglib2.0-0t64 \
     libjpeg62-turbo libpixman-1-0 libpulse0 libssl3t64 libstdc++6 libusb-1.0-0 libusbredirhost1t64 libusbredirparser1t64 zlib1g \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=qemu /qemu/build/qemu-system-aarch64 /qemu/build/qemu-img /qemu/build/qemu-io /qemu/build/bootrom_r5.bin /opt/gen5w/bin/
@@ -80,7 +82,9 @@ COPY tests/ tests/
 COPY runtime/qemu/ runtime/qemu/
 COPY supervisor/linux/smoke.sh supervisor/linux/smoke_firmware.py supervisor/linux/
 RUN python3 -m unittest discover -s tests -p 'test_*.py' \
-    && supervisor/linux/smoke.sh
+    && supervisor/linux/smoke.sh \
+    && python3 tests/qemu/test_camera.py /opt/gen5w/bin/qemu-system-aarch64 /tmp/gen5w-camera-test \
+    && python3 tests/qemu/test_shared_supervisor.py /opt/gen5w/bin/gen5w /opt/gen5w/bin
 
 FROM scratch AS export
 COPY --from=host-test /opt/gen5w/ /

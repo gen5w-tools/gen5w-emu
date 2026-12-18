@@ -693,7 +693,44 @@ struct gen5w_usbredir_aa {
     struct usbredirparser *parser;
     gen5w_usbredir_aa_callbacks cbs;
     void *ctx;
+    int hello_seen;
 };
+
+/* The parser's va_log calls log_func unconditionally; leaving it NULL
+ * crashes the process the first time the library logs anything. */
+static void aa_log_cb(void *priv, int level, const char *msg) {
+    (void)priv;
+    if (msg && level <= usbredirparser_info) {
+        fprintf(stderr, "gen5w-aa-usbredir: %s\n", msg);
+    }
+}
+
+static void aa_hello_cb(void *priv, struct usb_redir_hello_header *hdr) {
+    gen5w_usbredir_aa *aa = (gen5w_usbredir_aa *)priv;
+    (void)hdr;
+    if (aa) aa->hello_seen = 1;
+}
+
+static void aa_disconnect_ack_cb(void *priv) {
+    (void)priv;
+}
+
+/* No-op stubs for packet types we do not implement (iso, bulk streams,
+ * bulk receiving, filtering). The parser must never call through a NULL
+ * function pointer; QEMU only sends these when the matching capability
+ * was negotiated, which we do not advertise. */
+static void aa_noop_void_cb(void *priv) { (void)priv; }
+static void aa_noop_id_cb(void *priv, uint64_t id) { (void)priv; (void)id; }
+static void aa_noop_id_hdr_cb(void *priv, uint64_t id, const void *hdr) {
+    (void)priv; (void)id; (void)hdr;
+}
+static void aa_noop_packet_cb(void *priv, uint64_t id, void *hdr,
+                              uint8_t *data, int data_len) {
+    gen5w_usbredir_aa *aa = (gen5w_usbredir_aa *)priv;
+    (void)id; (void)hdr;
+    if (data && aa && aa->parser) usbredirparser_free_packet_data(aa->parser, data);
+    (void)data_len;
+}
 
 static int aa_read_cb(void *priv, uint8_t *data, int count) {
     gen5w_usbredir_aa *aa = (gen5w_usbredir_aa *)priv;
@@ -804,6 +841,23 @@ gen5w_usbredir_aa *gen5w_usbredir_aa_create(int client_fd,
     }
 
     aa->parser->priv = aa;
+    aa->parser->log_func = aa_log_cb;
+    aa->parser->hello_func = aa_hello_cb;
+    aa->parser->device_disconnect_ack_func = aa_disconnect_ack_cb;
+    aa->parser->device_disconnect_func = aa_noop_void_cb;
+    aa->parser->start_iso_stream_func = (usbredirparser_start_iso_stream)aa_noop_id_hdr_cb;
+    aa->parser->stop_iso_stream_func = (usbredirparser_stop_iso_stream)aa_noop_id_hdr_cb;
+    aa->parser->iso_stream_status_func = (usbredirparser_iso_stream_status)aa_noop_id_hdr_cb;
+    aa->parser->alloc_bulk_streams_func = (usbredirparser_alloc_bulk_streams)aa_noop_id_hdr_cb;
+    aa->parser->free_bulk_streams_func = (usbredirparser_free_bulk_streams)aa_noop_id_hdr_cb;
+    aa->parser->bulk_streams_status_func = (usbredirparser_bulk_streams_status)aa_noop_id_hdr_cb;
+    aa->parser->cancel_data_packet_func = aa_noop_id_cb;
+    aa->parser->filter_reject_func = aa_noop_void_cb;
+    aa->parser->start_bulk_receiving_func = (usbredirparser_start_bulk_receiving)aa_noop_id_hdr_cb;
+    aa->parser->stop_bulk_receiving_func = (usbredirparser_stop_bulk_receiving)aa_noop_id_hdr_cb;
+    aa->parser->bulk_receiving_status_func = (usbredirparser_bulk_receiving_status)aa_noop_id_hdr_cb;
+    aa->parser->iso_packet_func = (usbredirparser_iso_packet)aa_noop_packet_cb;
+    aa->parser->buffered_bulk_packet_func = (usbredirparser_buffered_bulk_packet)aa_noop_packet_cb;
     aa->parser->read_func = aa_read_cb;
     aa->parser->write_func = aa_write_cb;
     aa->parser->reset_func = aa_reset_cb;
@@ -829,7 +883,11 @@ gen5w_usbredir_aa *gen5w_usbredir_aa_create(int client_fd,
     usbredirparser_caps_set_cap(caps, usb_redir_cap_64bits_ids);
     usbredirparser_caps_set_cap(caps, usb_redir_cap_32bits_bulk_length);
 
-    usbredirparser_init(aa->parser, "gen5w-aa-usbredir 1.0", caps, USB_REDIR_CAPS_SIZE, 0);
+    /* We are the side exporting the physical device (USB host); without
+     * this flag the parser treats the connect/info packets we send as
+     * wrong-direction and drops them ("packet type unknown"). */
+    usbredirparser_init(aa->parser, "gen5w-aa-usbredir 1.0", caps, USB_REDIR_CAPS_SIZE,
+                        usbredirparser_fl_usb_host);
     return aa;
 }
 
@@ -840,6 +898,12 @@ void gen5w_usbredir_aa_destroy(gen5w_usbredir_aa *aa) {
         aa->parser = NULL;
     }
     free(aa);
+}
+
+/* Non-hello packets may only be sent after the peer's hello has been
+ * parsed; the parser drops (and logs) packets sent before that. */
+int gen5w_usbredir_aa_hello_received(gen5w_usbredir_aa *aa) {
+    return aa && aa->hello_seen ? 1 : 0;
 }
 
 int gen5w_usbredir_aa_do_read(gen5w_usbredir_aa *aa) {
@@ -963,6 +1027,7 @@ void gen5w_usbredir_aa_send_control_packet(gen5w_usbredir_aa *aa, uint64_t id,
         .index = index,
         .length = length,
     };
+    if (!data) data_len = 0;
     usbredirparser_send_control_packet(aa->parser, id, &hdr, (uint8_t *)data, data_len);
     if (aa->cbs.on_wake) aa->cbs.on_wake(aa->ctx);
 }
@@ -977,6 +1042,7 @@ void gen5w_usbredir_aa_send_bulk_packet(gen5w_usbredir_aa *aa, uint64_t id,
     hdr.status = status;
     hdr.length = (uint16_t)(length & 0xFFFF);
     hdr.length_high = (uint16_t)((length >> 16) & 0xFFFF);
+    if (!data) data_len = 0;
     usbredirparser_send_bulk_packet(aa->parser, id, &hdr, (uint8_t *)data, data_len);
     if (aa->cbs.on_wake) aa->cbs.on_wake(aa->ctx);
 }
@@ -990,6 +1056,7 @@ void gen5w_usbredir_aa_send_interrupt_packet(gen5w_usbredir_aa *aa, uint64_t id,
         .status = status,
         .length = length,
     };
+    if (!data) data_len = 0;
     usbredirparser_send_interrupt_packet(aa->parser, id, &hdr, (uint8_t *)data, data_len);
     if (aa->cbs.on_wake) aa->cbs.on_wake(aa->ctx);
 }

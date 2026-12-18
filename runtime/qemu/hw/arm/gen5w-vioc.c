@@ -230,15 +230,19 @@ static void vioc_display_vsf(Gen5WVIOCRegisters *s, unsigned display)
     for (unsigned j = 0; j < 4; j++) {
         unsigned channel = 4 * display + j;
         uint32_t *rdma = &s->rdma_words[channel * 0x40];
-        if (rdma[0] & VIOC_RDMA_UPD) {
+        bool update = rdma[0] & VIOC_RDMA_UPD;
+
+        if (update) {
             /* UPD is one pending request, not an event counter. Publish its
              * completion with this display's register update and consume it. */
             rdma[0] &= ~VIOC_RDMA_UPD;
             rdma[0x28 / 4] |= VIOC_RDMA_UPDD;
         }
-        if (s->rdma_disable_pending & (1u << channel)) {
-            /* SDEOF is a read-only device status, not a CFG interrupt/W1C
-             * source. Retain it until re-enable, reset or a new real request. */
+        if ((s->rdma_disable_pending & (1u << channel)) ||
+            (update && !(rdma[0] & VIOC_RDMA_IEN))) {
+            /* Stock CM4 requests UPD and waits for device EOF even when IEN
+             * is already clear. Complete that request at the same VSF.
+             * SDEOF stays readable across repeated disabled updates. */
             rdma[0x28 / 4] |= VIOC_RDMA_SDEOF;
             s->rdma_disable_pending &= ~(1u << channel);
         } else if (rdma[0] & VIOC_RDMA_IEN) {
@@ -528,6 +532,7 @@ static bool vioc_access(Gen5WVIOCRegisters *s, uint32_t addr,
 
 #ifndef GEN5W_VIOC_STANDALONE
 #include "gen5w-display.h"
+#include "gen5w-camera.h"
 #define TYPE_GEN5W_VIOC "gen5w-tcc803x-vioc-intr"
 OBJECT_DECLARE_SIMPLE_TYPE(Gen5WVIOC, GEN5W_VIOC)
 struct Gen5WVIOC {
@@ -549,10 +554,14 @@ struct Gen5WVIOC {
     int64_t display_deadline[3];
     QEMUTimer *wdma_timer;
     QEMUTimer *scaler_wdma_timer;
+    QEMUTimer *camera_timer;
+    Gen5WCamera *camera;
     uint64_t diagnostic_tick_count;
     bool diagnostic_last_enabled;
     /* Rebuilt under the BQL before driving IRQs, including after load. */
     QemuSeqLock poll_seq;
+    bool fast_writes;
+    uint32_t poll_config[0x31][0x38 / 4];
     uint32_t poll_disp_ctrl[3], poll_rdma_ctrl[18], poll_wdma_ctrl[12];
     uint32_t poll_disp[3], poll_rdma[18], poll_wdma[9], poll_sources[3];
     uint64_t poll_frame_deadline[3], poll_wdma_deadline[2], poll_next_deadline;
@@ -915,6 +924,57 @@ static bool vioc_scaler_writeback(Gen5WVIOC *s)
     return true;
 }
 
+/*
+ * Stock camera_videoin selects VIN0 and camera_wdma selects WDMA5.
+ * Model the decoded NTSC frame at the WDMA output, after guest setup
+ * of the VIN/VIQE/scaler path, using the requested output geometry.
+ */
+enum {
+    CAMERA_WDMA = 5,
+    CAMERA_CONTROL = 0x2d00,
+    CAMERA_WDMA_IEN = 1u << 28,
+    CAMERA_WDMA_CONT = 1u << 23,
+    CAMERA_EOFR = 1u << 5,
+    CAMERA_EOFF = 1u << 6,
+    CAMERA_PERIOD_NS = 33366667, /* 30000/1001 Hz */
+};
+
+static bool vioc_camera_active(Gen5WVIOC *s)
+{
+    return s->camera && (s->r.vin_words[0] & 1) &&
+           (s->r.wdma_words[CAMERA_WDMA * 0x40] & CAMERA_WDMA_IEN);
+}
+
+static void vioc_camera_tick(void *opaque)
+{
+    Gen5WVIOC *s = opaque;
+    uint32_t *w = &s->r.wdma_words[CAMERA_WDMA * 0x40];
+
+    if (!vioc_camera_active(s)) {
+        /* A disable completes at the next frame boundary. */
+        s->r.wdma_status[CAMERA_WDMA] |= CAMERA_EOFF;
+    } else {
+        if (gen5w_camera_dma(s->camera, w)) {
+            w[0x10 / 4] = w[3];
+            s->r.wdma_status[CAMERA_WDMA] |= CAMERA_EOFR | CAMERA_EOFF;
+            if (!(w[0] & CAMERA_WDMA_CONT)) {
+                w[0] &= ~CAMERA_WDMA_IEN;
+            }
+        }
+        if (w[0] & CAMERA_WDMA_IEN) {
+            timer_mod(s->camera_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                       CAMERA_PERIOD_NS);
+        }
+    }
+    vioc_update_irq(s);
+}
+
+void gen5w_vioc_set_camera(DeviceState *vioc, const char *image,
+                            const char *device, Error **errp)
+{
+    GEN5W_VIOC(vioc)->camera = gen5w_camera_new(image, device, errp);
+}
+
 static void vioc_wdma_complete(Gen5WVIOC *s, unsigned channel)
 {
     /* vioc_wdma_set_image clears IRQSTS after enabling the channel. Publish
@@ -1049,6 +1109,11 @@ static void vioc_present(Gen5WVIOC *s, uint32_t rdma[4][8], uint32_t ovp)
     }
 }
 
+void gen5w_vioc_set_fast_writes(DeviceState *vioc, bool enabled)
+{
+    GEN5W_VIOC(vioc)->fast_writes = enabled;
+}
+
 void gen5w_vioc_set_framebuffer_lock(DeviceState *vioc, QemuMutex *lock)
 {
     GEN5W_VIOC(vioc)->framebuffer_lock = lock;
@@ -1068,6 +1133,49 @@ static void vioc_gfx_update(void *opaque)
     }
 }
 static const GraphicHwOps vioc_gfx_ops = { .gfx_update = vioc_gfx_update };
+/*
+ * Configuration words that latch a mask of the written value and cannot
+ * change an IRQ or schedule a device event. Keep command and status words
+ * out of this table, including the DMA current-address register.
+ */
+static const uint32_t *vioc_config_word(const Gen5WVIOC *s, hwaddr addr)
+{
+    unsigned bank = addr >> 8;
+    unsigned offset = addr & 0xff;
+    unsigned word = offset / 4;
+    if (bank >= 4 && bank < 0x16 && offset && offset <= 0x24) {
+        return &s->r.rdma_words[(bank - 4) * 0x40 + word];
+    }
+    if (bank >= 0x18 && bank < 0x1f && offset < 0x38) {
+        return &s->r.wmix_words[bank - 0x18][word];
+    }
+    if (bank >= 0x20 && bank < 0x28 && offset < 0x18) {
+        return &s->r.sc_words[bank - 0x20][word];
+    }
+    if (bank >= 0x28 && bank < 0x31 &&
+        (offset == 8 || offset == 0xc || (offset >= 0x14 && offset <= 0x1c))) {
+        return &s->r.wdma_words[(bank - 0x28) * 0x40 + word];
+    }
+    return NULL;
+}
+
+static void vioc_publish_config(Gen5WVIOC *s)
+{
+    if (!s->fast_writes) {
+        return;
+    }
+    seqlock_write_begin(&s->poll_seq);
+    for (unsigned bank = 0; bank < ARRAY_SIZE(s->poll_config); bank++) {
+        for (unsigned word = 0; word < ARRAY_SIZE(s->poll_config[0]); word++) {
+            const uint32_t *value = vioc_config_word(s, bank * 0x100 + word * 4);
+            if (value) {
+                qatomic_set(&s->poll_config[bank][word], *value);
+            }
+        }
+    }
+    seqlock_write_end(&s->poll_seq);
+}
+
 static MemTxResult vioc_read(void *opaque, hwaddr addr, uint64_t *value,
                               unsigned size, MemTxAttrs attrs)
 {
@@ -1090,6 +1198,8 @@ static MemTxResult vioc_write(void *opaque, hwaddr addr, uint64_t value,
     bool display_timing = display < 3 &&
                           (offset == 0 || (offset >= 0x08 && offset <= 0x18));
     uint32_t old_timing = 0;
+    bool camera_was_active = (addr == CAMERA_CONTROL || addr == 0x4000) &&
+                             vioc_camera_active(s);
 
     if (display_timing) {
         old_timing = s->r.disp_words[addr / 4];
@@ -1097,6 +1207,16 @@ static MemTxResult vioc_write(void *opaque, hwaddr addr, uint64_t value,
     if (!vioc_access(&s->r, addr, size, true, &word)) {
         qemu_log_mask(LOG_UNIMP, "gen5w-vioc: unsupported write 0x%" HWADDR_PRIx "\n", addr);
         return MEMTX_ERROR;
+    }
+    if (s->fast_writes) {
+        const uint32_t *config = vioc_config_word(s, addr);
+        if (config) {
+            qatomic_set(&s->poll_config[addr >> 8][(addr & 0xff) / 4], *config);
+            return MEMTX_OK;
+        }
+    }
+    if (addr == 0xa0d4 || addr == 0xa0d8 || addr == 0xa0dc || addr == 0xa12c) {
+        vioc_publish_config(s);
     }
     if (addr == 0xa0d8) {
         for (unsigned i = 0; i < 4; i++) {
@@ -1140,6 +1260,16 @@ static MemTxResult vioc_write(void *opaque, hwaddr addr, uint64_t value,
     if (addr == 0xa0dc && (word & (1u << 4))) {
         timer_del(s->scaler_wdma_timer);
     }
+    if ((addr == CAMERA_CONTROL || addr == 0x4000) &&
+        (vioc_camera_active(s) || camera_was_active) &&
+        !timer_pending(s->camera_timer)) {
+        timer_mod(s->camera_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                   CAMERA_PERIOD_NS);
+    }
+    if (s->camera && addr == 0xa0dc && (word & (1u << CAMERA_WDMA))) {
+        timer_del(s->camera_timer);
+        s->r.wdma_mask[CAMERA_WDMA] = 0x1ff;
+    }
     if (display_timing) {
         uint32_t new_timing = s->r.disp_words[addr / 4];
         if (!offset && vioc_display_disable_requested(old_timing, new_timing)) {
@@ -1170,6 +1300,8 @@ static bool vioc_try_read_u32(void *opaque, hwaddr addr, uint32_t *value)
         if (channel < 12) {
             expires = &s->poll_frame_deadline[channel / 4];
         }
+    } else if (s->fast_writes && vioc_config_word(s, addr)) {
+        word = &s->poll_config[bank][offset / 4];
     } else if (bank >= 0x28 && bank < 0x31 && (offset == 0 || offset == 0x40)) {
         unsigned channel = bank - 0x28;
         word = offset ? &s->poll_wdma[channel] : &s->poll_wdma_ctrl[channel];
@@ -1194,8 +1326,26 @@ static bool vioc_try_read_u32(void *opaque, hwaddr addr, uint32_t *value)
                (uint64_t)qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= deadline;
     return !due && !seqlock_read_retry(&s->poll_seq, seq);
 }
+static bool vioc_try_noop_write_u32(void *opaque, hwaddr addr, uint32_t value)
+{
+    Gen5WVIOC *s = opaque;
+    hwaddr bank = addr >> 8;
+    uint32_t previous;
+
+    /*
+     * An unchanged display, RDMA or mixer control word has no write effect.
+     * The poll snapshot also rejects a due display event that could consume
+     * a pending RDMA update. Status, reset and WDMA commands stay serialized.
+     */
+    return s->fast_writes &&
+           (vioc_config_word(s, addr) ||
+            (!(addr & 0xff) && (bank < 3 || (bank >= 4 && bank < 0x16)))) &&
+           vioc_try_read_u32(s, addr, &previous) && previous == value;
+}
+
 static const MemoryRegionOps vioc_ops = {
     .try_read_u32 = vioc_try_read_u32,
+    .try_noop_write_u32 = vioc_try_noop_write_u32,
     .read_with_attrs = vioc_read, .write_with_attrs = vioc_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 4, .max_access_size = 4 },
@@ -1212,11 +1362,19 @@ static void vioc_reset(DeviceState *dev)
     memset(s->display_deadline, 0, sizeof(s->display_deadline));
     timer_del(s->wdma_timer);
     timer_del(s->scaler_wdma_timer);
+    timer_del(s->camera_timer);
     s->diagnostic_tick_count = 0;
     s->diagnostic_last_enabled = false;
     memset(s->scanout_rdma, 0, sizeof(s->scanout_rdma));
     s->scanout_ovp = 0;
     memset(&s->r, 0, sizeof(s->r));
+    /*
+     * LK can leave VIN0/WDMA5 running through the kernel handoff.
+     * The capture IRQ stays locally masked until a driver asks for it.
+     */
+    if (s->camera) {
+        s->r.wdma_mask[CAMERA_WDMA] = 0x1ff;
+    }
     /* Every group's three IRQMASKSET words reset to all ones. Local status
      * remains visible while its output IRQ is masked. */
     for (unsigned i = 0; i < 3; i++) {
@@ -1228,6 +1386,7 @@ static void vioc_reset(DeviceState *dev)
     for (unsigned i = 0; i < 18; i++) {
         vioc_rdma_reset(&s->r, i);
     }
+    vioc_publish_config(s);
     vioc_update_irq(s);
 }
 static int vioc_pre_load(void *opaque)
@@ -1283,12 +1442,23 @@ static int vioc_post_load(void *opaque, int version_id)
         timer_del(timer);
         timer_mod(timer, s->display_deadline[i]);
     }
+    if (s->camera && version_id < 19) {
+        s->r.wdma_mask[CAMERA_WDMA] = 0x1ff;
+        if (vioc_camera_active(s)) {
+            timer_mod(s->camera_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                       CAMERA_PERIOD_NS);
+        }
+    }
+    if (!s->camera) {
+        timer_del(s->camera_timer);
+    }
+    vioc_publish_config(s);
     vioc_update_irq(s);
     return 0;
 }
 
 static const VMStateDescription vmstate_vioc = {
-    .name = TYPE_GEN5W_VIOC, .version_id = 18, .minimum_version_id = 2,
+    .name = TYPE_GEN5W_VIOC, .version_id = 19, .minimum_version_id = 2,
     .pre_load = vioc_pre_load,
     .post_load = vioc_post_load,
     .fields = (const VMStateField[]) {
@@ -1329,6 +1499,7 @@ static const VMStateDescription vmstate_vioc = {
         VMSTATE_TIMER_PTR_V(scaler_wdma_timer, Gen5WVIOC, 10),
         VMSTATE_UINT32_2DARRAY_V(scanout_rdma, Gen5WVIOC, 4, 8, 17),
         VMSTATE_UINT32_V(scanout_ovp, Gen5WVIOC, 17),
+        VMSTATE_TIMER_PTR_V(camera_timer, Gen5WVIOC, 19),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -1356,6 +1527,7 @@ static void vioc_realize(DeviceState *dev, Error **errp)
     s->wdma_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vioc_wdma_done, s);
     s->scaler_wdma_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                        vioc_scaler_wdma_done, s);
+    s->camera_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vioc_camera_tick, s);
     s->console = graphic_console_init(dev, 0, &vioc_gfx_ops, s);
 }
 static void vioc_finalize(Object *obj)
@@ -1367,6 +1539,8 @@ static void vioc_finalize(Object *obj)
     }
     timer_free(s->wdma_timer);
     timer_free(s->scaler_wdma_timer);
+    timer_free(s->camera_timer);
+    gen5w_camera_free(s->camera);
 }
 
 static void vioc_class_init(ObjectClass *oc, const void *data)

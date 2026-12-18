@@ -1,4 +1,6 @@
+import Gen5WRemote
 import Gen5WControl
+import Gen5WService
 import Foundation
 import CryptoKit
 import Darwin
@@ -183,8 +185,18 @@ func run(_ root: URL, paused: Bool, debug: Bool) throws {
 }
 do {
     let args = Array(CommandLine.arguments.dropFirst())
-    guard let command = args.first else { throw Failure("usage: gen5w init-diagnostic RUNTIME GUESTS BUNDLE | inspect BUNDLE | fork SOURCE DEST | run BUNDLE [--debug] [--paused] | status BUNDLE | reset BUNDLE | stop BUNDLE --force") }
+    guard let command = args.first else { throw Failure("usage: gen5w vm COMMAND | mcp | init-diagnostic RUNTIME GUESTS BUNDLE | inspect BUNDLE | fork SOURCE DEST | run BUNDLE [--debug] [--paused] | status BUNDLE | reset BUNDLE | stop BUNDLE --force") }
+    let executable = Bundle.main.executableURL ?? url(CommandLine.arguments[0])
+    let supervisor = SupervisorClient(executable: executable)
     switch command {
+    case "serve" where args.count == 1:
+        try serveVMs(executable: executable)
+    case "worker" where args.count == 2:
+        try runWorker(args[1])
+    case "vm":
+        try managedCLI(Array(args.dropFirst()), client: supervisor)
+    case "mcp" where args.count == 1:
+        serveMCP(supervisor)
     case "init-diagnostic" where args.count == 4:
         try initialize(url(args[1]), url(args[2]), url(args[3]))
         try emit(["event": "bundle-created", "scope": "owned-diagnostic"])

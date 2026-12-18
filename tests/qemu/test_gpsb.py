@@ -397,7 +397,9 @@ def main():
                     write(enable_addr, 1 << 24)
                     write(base + dmaicr, ied)
                     write(base + dmactr, control | dma_en)
-                    run_dma(base)
+                    # Even with the VM clock stopped, an idle-bus packet
+                    # completes at START and makes its level IRQ visible.
+                    assert read(base + dmaicr) & isd
                     assert read_ram(ram_tx, len(payload)) == payload
                     assert read_ram(ram_rx - 4, len(payload) + 8) == (
                         b'\xcc' * 4 + b'\xff' * len(payload) + b'\xcc' * 4)

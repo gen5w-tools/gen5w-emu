@@ -390,7 +390,7 @@ static bool gpsb_dma_write_frame(hwaddr address, unsigned width, bool big_endian
                                width / 8) == MEMTX_OK;
 }
 
-static void gpsb_dma_timer(void *opaque)
+static void gpsb_dma_transfer(void *opaque)
 {
     GPSBDMAContext *context = opaque;
     Gen5WGPSB *s = context->owner;
@@ -475,6 +475,7 @@ out:
 
 static void gpsb_dma_start(Gen5WGPSB *s, unsigned channel)
 {
+    uint32_t mode = gpsb_channel_regs(s, channel)[GPSB_MODE / 4];
     unsigned width;
     uint32_t bytes;
 
@@ -483,8 +484,15 @@ static void gpsb_dma_start(Gen5WGPSB *s, unsigned channel)
         gpsb_dma_can_start(s, channel, width, bytes)) {
         s->dma_active[channel] = 1;
         s->dma_offset[channel] = 0;
-        timer_mod(s->dma_timer[channel],
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + GPSB_DMA_DELAY_NS);
+        if (mode & GPSB_MODE_LB) {
+            timer_mod(s->dma_timer[channel],
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + GPSB_DMA_DELAY_NS);
+        } else {
+            /* An unconnected bus has all its RX data ready. Finish the
+             * bounded packet on START, so a short SPI request does not wait
+             * on an artificial 10 ms delay plus host timer dispatch. */
+            gpsb_dma_transfer(&s->dma_context[channel]);
+        }
     }
 }
 
@@ -719,7 +727,7 @@ static void gpsb_init(Object *obj)
 
     for (unsigned i = 0; i < GPSB_CHANNELS; i++) {
         s->dma_context[i] = (GPSBDMAContext) { .owner = s, .channel = i };
-        s->dma_timer[i] = timer_new_ns(QEMU_CLOCK_VIRTUAL, gpsb_dma_timer,
+        s->dma_timer[i] = timer_new_ns(QEMU_CLOCK_VIRTUAL, gpsb_dma_transfer,
                                        &s->dma_context[i]);
         sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq[i]);
     }

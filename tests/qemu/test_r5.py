@@ -125,7 +125,8 @@ def main():
                     call('writel 0x1ba10000 99')  # full FIFO must retain its contents
                     call('writel 0x1ba10074 0x20')
                     assert read(0x1b810044) >> 20 == 8
-                    assert read(0x1b901208) & (1 << 23)
+                    assert read(0x1b901208) & 1  # R5 mailbox 0 NS RX, INTID 64
+                    assert not read(0x1b901208) & (1 << 23)
                     assert [read(0x1b810020) for _ in range(8)] == list(range(1, 9))
                     assert read(0x1b810044) == 0x10001
                     assert read(0x1b90120c) & 1  # AP endpoint TX done, R5 mirror
@@ -274,7 +275,7 @@ def main():
                         assert read(0x14400000 + offset) == 0
                         assert read(0x1b936000 + offset) == 0
                         call(f'writel {0x14400000 + offset:#x} 0x13579bdf')
-                        assert read(0x1b936000 + offset) == 0x13579bdf
+                        assert read(0x1b936000 + offset) == 0
                     qmp.command('system_reset')
                     for offset in range(0x164, 0x174, 4):
                         assert read(0x14400000 + offset) == 0

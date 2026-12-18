@@ -27,6 +27,7 @@
 #include "system/block-backend.h"
 #include "target/arm/cpu.h"
 #include "target/arm/gtimer.h"
+#include "target/arm/tcg/gen5w-fast-el3.h"
 #include "gen5w-psci.h"
 #include "gen5w-gps.h"
 #include "gen5w-micom.h"
@@ -54,6 +55,8 @@ struct Gen5WMachineState {
     MemoryRegion ap_vectors[2], ap_secure_vectors[2];
     ARMCPU *ap_cpus[4];
     bool ap_released;
+    bool fast_mode;
+    bool fast_el3;
     bool secondary_pmu[3], secondary_released[3];
     uint64_t secondary_epoch[3];
     uint64_t reset_epoch;
@@ -78,6 +81,8 @@ struct Gen5WMachineState {
     bool display_strap; /* stock devboard panel straps + SerDes answers */
     char *audio_path, *audio_audiodev, *microphone_audiodev;
     uint32_t audio_rate, audio_inputs;
+    bool rear_camera, rear_camera_set;
+    char *rear_camera_image, *rear_camera_device;
     uint32_t board_adc[4];
     bool diagnostic_psci;
     bool diagnostic_micom;
@@ -458,6 +463,8 @@ static const MemoryRegionOps ap_smu_ops = {
 static void gen5w_r5_init(Gen5WMachineState *s)
 {
     Object *cpu = object_new(ARM_CPU_TYPE_NAME("cortex-r5f"));
+    ARM_CPU(cpu)->gen5w_r5_poll_timer = true;
+    ARM_CPU(cpu)->gen5w_r5_fast_poll = s->fast_mode;
     memory_region_init(&s->r5_space, OBJECT(s), "gen5w.r5-space", UINT64_MAX);
     memory_region_init_alias(&s->r5_shared, OBJECT(s), "gen5w.r5-shared",
                              get_system_memory(), 0, UINT64_MAX);
@@ -550,6 +557,7 @@ static void gen5w_r5_init(Gen5WMachineState *s)
     qemu_register_reset(r5_board_reset, s);
     object_property_set_link(cpu, "memory", OBJECT(&s->r5_space), &error_abort);
     qdev_realize(DEVICE(cpu), NULL, &error_fatal);
+    gen5w_timer_set_poll_cpu(s->r5_timer, ARM_CPU(cpu));
     qemu_register_reset(reset_cpu, cpu);
     /* Separate MICOM GIC-400, Part 11 ch5: 480 external interrupt inputs.
      * Security attribution/filtering of MICOM masters remains unmodeled.
@@ -573,7 +581,9 @@ static void gen5w_r5_init(Gen5WMachineState *s)
                                                    0x1b800000 + pair * 0x10000, NULL);
         SysBusDevice *mboxbus = SYS_BUS_DEVICE(mailbox);
         sysbus_mmio_map(mboxbus, 1, 0x1ba00000 + pair * 0x10000);
-        const int r5_irqs[] = {53 + pair * 2, 52 + pair * 2,
+        /* MICOM GIC INTIDs 63–67 are the five mailbox slave RX lines.
+         * QEMU's external GPIO inputs are numbered from INTID 32. */
+        const int r5_irqs[] = {63 + pair - 32, 52 + pair * 2,
                                63 + pair * 2, 62 + pair * 2};
         for (unsigned i = 0; i < 4; i++) {
             DeviceState *split = qdev_new("split-irq");
@@ -617,6 +627,45 @@ static void set_usb_adb_chardev(Object *obj, const char *value, Error **errp)
 
     g_free(s->usb_adb_chardev);
     s->usb_adb_chardev = g_strdup(value);
+}
+
+static void get_a32_handoff(Object *obj, Visitor *v, const char *name,
+                            void *opaque, Error **errp)
+{
+    Gen5WMachineState *s = GEN5W_MACHINE(obj);
+    int64_t first = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(s->ap_cpus); i++) {
+        ARMCPU *cpu = s->ap_cpus[i];
+        int64_t ns = cpu ? qatomic_read(&cpu->gen5w_ns_mmu_ns) : 0;
+        if (ns > 0 && (!first || ns < first)) {
+            first = ns;
+        }
+    }
+    visit_type_int64(v, name, &first, errp);
+}
+
+static void get_a32_hvf_slices(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    Gen5WMachineState *s = GEN5W_MACHINE(obj);
+    uint64_t slices = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(s->ap_cpus); i++) {
+        ARMCPU *cpu = s->ap_cpus[i];
+        if (cpu) {
+            slices += qatomic_read(&cpu->gen5w_hvf_slices);
+        }
+    }
+    visit_type_uint64(v, name, &slices, errp);
+}
+
+static bool get_fast_mode(Object *obj, Error **errp)
+{
+    return GEN5W_MACHINE(obj)->fast_mode;
+}
+
+static void set_fast_mode(Object *obj, bool value, Error **errp)
+{
+    GEN5W_MACHINE(obj)->fast_mode = value;
 }
 
 static bool get_display_strap(Object *obj, Error **errp) { return GEN5W_MACHINE(obj)->display_strap; }
@@ -669,6 +718,46 @@ static void set_microphone_audiodev(Object *obj, const char *value,
 
     g_free(s->microphone_audiodev);
     s->microphone_audiodev = g_strdup(value);
+}
+
+static bool get_rear_camera(Object *obj, Error **errp)
+{
+    Gen5WMachineState *s = GEN5W_MACHINE(obj);
+    if (s->rear_camera_set) {
+        return s->rear_camera;
+    }
+    return s->r5_rom || s->rear_camera_image || s->rear_camera_device;
+}
+
+static void set_rear_camera(Object *obj, bool value, Error **errp)
+{
+    Gen5WMachineState *s = GEN5W_MACHINE(obj);
+    s->rear_camera = value;
+    s->rear_camera_set = true;
+}
+
+static char *get_rear_camera_image(Object *obj, Error **errp)
+{
+    return g_strdup(GEN5W_MACHINE(obj)->rear_camera_image);
+}
+
+static void set_rear_camera_image(Object *obj, const char *value, Error **errp)
+{
+    Gen5WMachineState *s = GEN5W_MACHINE(obj);
+    g_free(s->rear_camera_image);
+    s->rear_camera_image = g_strdup(value);
+}
+
+static char *get_rear_camera_device(Object *obj, Error **errp)
+{
+    return g_strdup(GEN5W_MACHINE(obj)->rear_camera_device);
+}
+
+static void set_rear_camera_device(Object *obj, const char *value, Error **errp)
+{
+    Gen5WMachineState *s = GEN5W_MACHINE(obj);
+    g_free(s->rear_camera_device);
+    s->rear_camera_device = g_strdup(value);
 }
 
 static bool get_diagnostic_micom(Object *obj, Error **errp)
@@ -772,6 +861,12 @@ static void gen5w_init(MachineState *machine)
     DeviceState *i2c;
     DeviceState *gpsb;
     DeviceState *secure = NULL;
+    bool rear_camera = get_rear_camera(OBJECT(s), NULL);
+    if (s->rear_camera_image && s->rear_camera_device) {
+        error_report("Choose one rear camera source: rear-camera-image or "
+                     "rear-camera-device");
+        exit(1);
+    }
     if (s->r5_rom && (s->diagnostic_psci || s->lk_boot)) {
         error_report("r5-rom owns reset/stage execution; diagnostic-psci and lk-boot are separate entry modes");
         exit(1);
@@ -796,6 +891,21 @@ static void gen5w_init(MachineState *machine)
     if (n < 1 || n > 4) {
         error_report("Gen5W requires 1..4 A53 cores; r5-rom adds R5 and CM4 CPUs to -smp (3..6 total)");
         exit(1);
+    }
+    if (s->fast_mode) {
+#ifdef GEN5W_FAST_EL3
+        if (!tcg_enabled() ||
+            strcmp(machine->cpu_type, ARM_CPU_TYPE_NAME("cortex-a53"))) {
+            error_setg(&error_fatal, "Fast Mode requires TCG and Cortex-A53");
+        }
+        Error *err = NULL;
+        s->fast_el3 = gen5w_fast_el3_init(&err);
+        if (err) {
+            warn_report_err(err);
+        }
+#else
+        error_setg(&error_fatal, "Fast Mode requires an Apple Silicon macOS runtime");
+#endif
     }
     bool playback_enabled = strcmp(s->audio_path, "off") != 0;
 
@@ -851,6 +961,11 @@ static void gen5w_init(MachineState *machine)
     /* Supplied DT /sram-memory reg; LK sram_map.h uses this for warm boot.
      * QEMU system_reset retains RAM; a fresh process starts zero-filled.
      * This is an explicit diagnostic retention policy, not power-domain proof. */
+#ifdef GEN5W_FAST_EL3
+    if (s->fast_el3) {
+        gen5w_fast_set_ram(memory_region_get_ram_ptr(machine->ram), machine->ram_size);
+    }
+#endif
     memory_region_init_ram(&s->sram, NULL, "gen5w.sram", 0x40000,
                            &error_fatal);
     memory_region_add_subregion(get_system_memory(), 0xf0000000, &s->sram);
@@ -917,6 +1032,7 @@ static void gen5w_init(MachineState *machine)
         i2c = qdev_new("gen5w-tcc803x-i2c");
         qdev_prop_set_bit(i2c, "empty-bus", s->lk_boot || s->r5_rom != NULL);
         qdev_prop_set_bit(i2c, "serdes-strap", s->display_strap);
+        qdev_prop_set_bit(i2c, "rear-camera", rear_camera);
         SysBusDevice *bus = SYS_BUS_DEVICE(i2c);
         sysbus_realize_and_unref(bus, &error_fatal);
         /* Eight DT master nodes (0..3 enabled, 4..7 disabled). */
@@ -958,10 +1074,20 @@ static void gen5w_init(MachineState *machine)
         Object *cpu = object_new(machine->cpu_type);
         cpus[i] = ARM_CPU(cpu);
         s->ap_cpus[i] = cpus[i];
+        cpus[i]->gen5w_ap_cpu = true;
+#ifdef GEN5W_FAST_EL3
+        if (s->fast_mode) {
+            cpus[i]->gen5w_android_fast = true;
+        }
+        if (s->fast_el3) {
+            CPU(cpu)->tcg_exec_fast_slice = gen5w_fast_el3_exec;
+        }
+#endif
         if (s->r5_rom) {
             object_property_set_link(cpu, "memory", OBJECT(&s->ap_space), &error_abort);
             object_property_set_link(cpu, "secure-memory",
                                      OBJECT(&s->ap_secure_space), &error_abort);
+            cpus[i]->board_psci_is_call = gen5w_poweroff_is_call;
         }
         object_property_set_int(cpu, "mp-affinity", i, &error_abort);
         object_property_set_int(cpu, "reset-cbar", 0x17300000, &error_abort);
@@ -1320,7 +1446,12 @@ static void gen5w_init(MachineState *machine)
         /* Supplied DT vioc_intr routes: level-high SPI 0x77..0x7a (GIC INTID
          * 151..154). The panel drives masked display events. */
         DeviceState *vioc = qdev_new("gen5w-tcc803x-vioc-intr");
+        gen5w_vioc_set_fast_writes(vioc, s->fast_mode);
         gen5w_vioc_set_framebuffer_lock(vioc, gen5w_gpu_framebuffer_lock(gpu));
+        if (rear_camera) {
+            gen5w_vioc_set_camera(vioc, s->rear_camera_image,
+                                   s->rear_camera_device, &error_fatal);
+        }
         bus = SYS_BUS_DEVICE(vioc);
         sysbus_realize_and_unref(bus, &error_fatal);
         sysbus_mmio_map(bus, 0, 0x12000000);
@@ -1447,6 +1578,7 @@ static void gen5w_init(MachineState *machine)
         sysbus_mmio_map(SYS_BUS_DEVICE(otp), 2, 0x1910108c);
         sysbus_mmio_map(SYS_BUS_DEVICE(otp), 3, 0x1910109c);
         object_property_set_link(OBJECT(s->secure_info), "otp", OBJECT(otp), &error_fatal);
+        qdev_prop_set_bit(s->secure_info, "reset-status-w1c", s->r5_rom != NULL);
         SysBusDevice *secure_info_bus = SYS_BUS_DEVICE(s->secure_info);
         sysbus_realize_and_unref(secure_info_bus, &error_fatal);
         sysbus_mmio_map(secure_info_bus, 0, 0x144001c0);
@@ -1477,6 +1609,8 @@ static void gen5w_init(MachineState *machine)
         sysbus_realize_and_unref(pmu_bus, &error_fatal);
         qdev_connect_gpio_out_named(pmu, "ap-release", 0,
                                    qemu_allocate_irq(ap_release_irq, s, 0));
+        qdev_connect_gpio_out_named(pmu, "cold-reset", 0,
+                                   qdev_get_gpio_in_named(s->secure_info, "cold-reset", 0));
         for (unsigned i = 0; i < 3; i++) {
             qdev_connect_gpio_out_named(pmu, "secondary-release", i,
                                        qemu_allocate_irq(secondary_pmu_irq, s, i));
@@ -1501,6 +1635,8 @@ static void gen5w_init(MachineState *machine)
         gen5w_r5_ccu_bind_timer(ccu, s->ap_timer);
         DeviceState *timer = qdev_new("gen5w-tcc803x-timer32");
         s->r5_watchdog = sysbus_create_simple("gen5w-r5-watchdog", 0x1b934000, NULL);
+        qdev_connect_gpio_out_named(s->r5_watchdog, "cold-reset", 0,
+                                   qdev_get_gpio_in_named(s->secure_info, "cold-reset", 1));
         s->r5_timer = timer;
         qdev_prop_set_bit(timer, "micom", true);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(timer), &error_fatal);
@@ -1538,6 +1674,13 @@ static void gen5w_class_init(ObjectClass *oc, const void *data)
     mc->max_cpus = 6;
     mc->default_ram_size = 4 * GiB;
     mc->default_ram_id = "gen5w.ram";
+    object_class_property_add_bool(oc, "fast-mode", get_fast_mode, set_fast_mode);
+    object_class_property_add(oc, "x-a32-handoff-ns", "int", get_a32_handoff,
+                              NULL, NULL, NULL);
+    object_class_property_add(oc, "x-a32-hvf-slices", "uint64", get_a32_hvf_slices,
+                              NULL, NULL, NULL);
+    object_class_property_set_description(oc, "fast-mode",
+        "Accelerate the Cortex-A53 monitor and nonsecure AArch32 Android execution");
     object_class_property_add_bool(oc, "oss-secure-clock", get_oss_clock, set_oss_clock);
     object_class_property_set_description(oc, "oss-secure-clock",
         "OSS-based assumptions: behavioral A53 secure clock tree, not firmware monitor");
@@ -1556,6 +1699,18 @@ static void gen5w_class_init(ObjectClass *oc, const void *data)
                                   set_microphone_audiodev);
     object_class_property_set_description(oc, "microphone-audiodev",
         "QEMU audiodev ID for the stock I2S3 microphone input");
+    object_class_property_add_bool(oc, "rear-camera", get_rear_camera,
+                                   set_rear_camera);
+    object_class_property_set_description(oc, "rear-camera",
+        "TW9990 rear camera and VIOC capture (default on for stock r5-rom boot)");
+    object_class_property_add_str(oc, "rear-camera-image",
+                                  get_rear_camera_image, set_rear_camera_image);
+    object_class_property_set_description(oc, "rear-camera-image",
+        "Local PNG or JPEG for rear camera capture");
+    object_class_property_add_str(oc, "rear-camera-device",
+                                  get_rear_camera_device, set_rear_camera_device);
+    object_class_property_set_description(oc, "rear-camera-device",
+        "Rear camera: AVFoundation unique ID on macOS, /dev/videoN on Linux, empty for default");
     object_class_property_add_bool(oc, "display-strap", get_display_strap,
                                    set_display_strap);
     object_class_property_set_description(oc, "display-strap",
@@ -1635,6 +1790,8 @@ static void gen5w_instance_finalize(Object *obj)
     g_free(s->audio_path);
     g_free(s->audio_audiodev);
     g_free(s->microphone_audiodev);
+    g_free(s->rear_camera_image);
+    g_free(s->rear_camera_device);
 }
 
 static const TypeInfo gen5w_type = {

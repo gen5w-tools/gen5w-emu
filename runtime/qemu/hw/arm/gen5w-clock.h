@@ -46,6 +46,8 @@ void gen5w_iobus_state_bind(Gen5WIOBus *state);
 void gen5w_timer_secure_clock(struct DeviceState *timer, uint32_t rate, bool reset);
 uint32_t gen5w_r5_ccu_source_rate(struct DeviceState *ccu, unsigned source);
 void gen5w_r5_ccu_bind_timer(struct DeviceState *ccu, struct DeviceState *timer);
+struct ArchCPU;
+void gen5w_timer_set_poll_cpu(struct DeviceState *timer, struct ArchCPU *cpu);
 void gen5w_timer_set_ccu(struct DeviceState *timer, struct DeviceState *ccu);
 void gen5w_timer_clock_before_change(struct DeviceState *timer);
 void gen5w_timer_clock_after_change(struct DeviceState *timer);

@@ -2,6 +2,7 @@ import CLinux
 import Foundation
 import Gen5WControl
 import Gen5WCore
+import Gen5WRemote
 import Glibc
 
 private let commands: [String: String] = [
@@ -22,7 +23,7 @@ private let commands: [String: String] = [
 private let groups = ["image", "snapshot", "usb", "micom"]
 private let booleanFlags: Set<String> = ["json", "help", "enable-optee", "skip-navigation-maps", "reference", "yes", "folder", "follow"]
 
-private struct CLI {
+struct CLI {
     let command: String
     let json: Bool
     let help: Bool
@@ -87,10 +88,16 @@ private struct CLI {
         if let syntax = commands[command] { return "gen5w \(command) \(syntax) [--json]\n" }
         let scoped = command.isEmpty ? commands.keys.sorted() : commands.keys.filter { $0.hasPrefix(command + " ") }.sorted()
         return "Gen5W emulator supervisor\nUsage: gen5w <command> [--json]\n\n" +
+            (command.isEmpty ? "  mcp  Run the MCP server over stdio\n  vm   Manage the same VMs using the shared command interface\n" : "") +
             scoped.map { "  \($0) \(commands[$0]!)" }.joined(separator: "\n") + "\n"
     }
 
-    func execute() throws -> Any? {
+    var usesSupervisor: Bool {
+        !help && commands[command] != nil && !command.hasPrefix("image ") &&
+            command != "logs" && command != "console" && command != "usb devices"
+    }
+
+    func execute(store selected: Store? = nil, cwd: URL? = nil, waits: VMWaits? = nil) throws -> Any? {
         guard command.isEmpty || groups.contains(command) || commands[command] != nil else {
             throw Failure("Unknown command \(command).")
         }
@@ -103,7 +110,10 @@ private struct CLI {
                 throw Failure("Unknown flag --\(option) for \(command).")
             }
         }
-        let store = try Store()
+        let store = try selected ?? Store()
+        func absolute(_ path: String) -> String {
+            URL(fileURLWithPath: path, relativeTo: cwd).standardizedFileURL.path
+        }
         let id = values.first ?? ""
         let reference = ["id": id]
         switch command {
@@ -131,14 +141,14 @@ private struct CLI {
             try store.removeImage(id)
             return reference
         case "create", "run":
-            let vm = try store.createVM(id, image: required("image"), config: required("config"))
+            let vm = try store.createVM(id, image: required("image"), config: absolute(required("config")))
             if command == "create" { return try store.status(vm) }
             do { return try store.start(id, restore: nil) }
             catch { throw Failure("VM \(id) was created, but could not start: \(error)") }
         case "start":
             return try store.start(id, restore: options["snapshot"].flatMap { $0.isEmpty ? nil : $0 })
         case "stop":
-            try store.stop(id)
+            try store.stop(id) { waits?.interrupt(id, reason: "user_stop") }
             return ["id": id, "status": "stopped"]
         case "inspect":
             return try store.status(store.vm(id))
@@ -149,12 +159,10 @@ private struct CLI {
                 ["id", "image", "status", "created"].compactMap { vm[$0] as? String }.joined(separator: "\t")
             }).joined(separator: "\n") + "\n"
         case "rm":
-            let registry = try lock(store.url("locks", "registry"))
-            defer { try? registry.close() }
-            try store.stopped(id) { _ in try fm.removeItem(at: store.url("vms", id)) }
+            try store.removeVM(id, retainFiles: false)
             return reference
         case "update":
-            let config = try VMConfig.load(required("config"))
+            let config = try VMConfig.load(absolute(required("config")))
             try store.stopped(id) { vm in
                 guard config.otp_seed == vm.config.otp_seed else {
                     throw Failure("otp_seed is fixed when the VM is created.")
@@ -173,7 +181,9 @@ private struct CLI {
             return reference
         case "pause", "resume":
             let state = try store.withQMP(id) { _, _, qmp in
+                if command == "resume", waits?.active(id) == true { throw Failure("A diagnostic wait owns this run.") }
                 _ = try qmp.command(command == "pause" ? "stop" : "cont")
+                if command == "pause" { waits?.interrupt(id, reason: "user_pause") }
                 return try GuestControl.status(qmp)
             }
             return ["id": id, "status": state == "prelaunch" ? "paused" : state]
@@ -182,7 +192,9 @@ private struct CLI {
         case "snapshot check":
             return try store.snapshotCapability(id)
         case "snapshot save", "snapshot restore", "snapshot rm":
-            try store.snapshotCommand(String(command.dropFirst("snapshot ".count)), id: id, tag: values[1])
+            try store.snapshotCommand(String(command.dropFirst("snapshot ".count)), id: id, tag: values[1]) {
+                if waits?.active(id) == true { throw Failure("A diagnostic wait owns this run.") }
+            }
             return ["id": id, "name": values[1]]
         case "usb devices":
             let devices = try USBHostDiscovery.listDevices()
@@ -193,7 +205,7 @@ private struct CLI {
             }).joined(separator: "\n") + "\n"
         case "usb attach":
             let folder = flag("folder")
-            let path = try existing(values[1], directory: folder)
+            let path = try existing(absolute(values[1]), directory: folder)
             try store.withQMP(id, timeout: 15) { _, _, qmp in try GuestControl.attachUSB(qmp, path: path, folder: folder) }
             return reference
         case "usb attach-host":
@@ -223,7 +235,7 @@ private struct CLI {
             try store.withQMP(id) { _, _, qmp in try GuestControl.touch(qmp, x: x, y: y, down: phase != "up") }
             return reference
         case "screenshot":
-            let path = URL(fileURLWithPath: values[1]).standardizedFileURL
+            let path = URL(fileURLWithPath: absolute(values[1]))
             try store.withQMP(id, timeout: 8) { _, run, qmp in
                 let stage = URL(fileURLWithPath: run.socket("screenshot-" + UUID().uuidString))
                 defer { try? fm.removeItem(at: stage) }
@@ -270,6 +282,8 @@ private struct CLI {
         guard ["0", "5"].contains(uart) else { throw Failure("--uart must be 0 or 5.") }
         let duration = try parseDuration(options["read-for"] ?? "0")
         guard (0...30).contains(duration) else { throw Failure("--read-for must be between 0 and 30s.") }
+        let lease = try store.consoleLease(id)
+        defer { try? lease.close() }
         let console = try store.withQMP(id, timeout: 3) { _, run, _ in try Console(path: run.socket("uart" + uart)) }
         if let send { return try textResult(id, console.exchange(send, duration: duration)) }
         _ = gen5w_watch_shutdown()
@@ -314,7 +328,8 @@ private func readCredentials() throws -> Data {
 }
 
 private func outputJSON(_ value: Any, pretty: Bool = false) throws {
-    let options: JSONSerialization.WritingOptions = pretty ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes] : [.withoutEscapingSlashes]
+    var options: JSONSerialization.WritingOptions = [.sortedKeys, .withoutEscapingSlashes]
+    if pretty { options.insert(.prettyPrinted) }
     let bytes = try JSONSerialization.data(withJSONObject: value, options: options)
     try FileHandle.standardOutput.write(contentsOf: bytes + Data([10]))
 }
@@ -340,11 +355,28 @@ private func run(_ args: [String]) throws {
                               readyPath: args[7])
         return
     }
-    let cli = try CLI(args)
-    if ["start", "run", "snapshot save", "snapshot restore"].contains(cli.command) {
-        _ = gen5w_watch_shutdown()
+    if args.first == "serve", args.count <= 2 {
+        try serveLinux(Store(path: args.dropFirst().first))
+        return
     }
-    if let result = try cli.execute() {
+    if args.first == "mcp", args.count == 1 {
+        serveMCP(try Store().supervisorClient)
+        return
+    }
+    if args.first == "vm" {
+        try managedCLI(Array(args.dropFirst()), client: Store().supervisorClient)
+        return
+    }
+    let cli = try CLI(args)
+    let result: Any?
+    if cli.usesSupervisor {
+        let client = try Store().supervisorClient
+        let request = try VMRequest(.native, arguments: ["arguments": args, "cwd": fm.currentDirectoryPath])
+        result = try JSONSerialization.jsonObject(with: client.raw(request, timeout: 630), options: .fragmentsAllowed)
+    } else {
+        result = try cli.execute()
+    }
+    if let result, !(result is NSNull) {
         if cli.json { try outputJSON(result) }
         else if let text = result as? String { try FileHandle.standardOutput.write(contentsOf: Data(text.utf8)) }
         else if let reference = result as? [String: String], reference.count <= 2,

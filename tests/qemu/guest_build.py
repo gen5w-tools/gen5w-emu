@@ -1,12 +1,19 @@
 """Assembler-only owned freestanding diagnostics; refuse unresolved text relocations."""
+import importlib.util
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
-from toolchain import llvm_tool
+_toolchain_spec = importlib.util.spec_from_file_location(
+    'toolchain', Path(__file__).resolve().parents[2] / 'scripts' / 'toolchain.py')
+_toolchain = sys.modules.get('toolchain')
+if _toolchain is None:
+    _toolchain = importlib.util.module_from_spec(_toolchain_spec)
+    sys.modules['toolchain'] = _toolchain
+    _toolchain_spec.loader.exec_module(_toolchain)
+llvm_tool = _toolchain.llvm_tool
 
 CLANG = ['xcrun', 'clang'] if sys.platform == 'darwin' else [os.environ.get('CLANG', 'clang')]
 OBJCOPY = llvm_tool('llvm-objcopy')

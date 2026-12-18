@@ -16,6 +16,29 @@ public enum AudioInputs: String, Codable, CaseIterable, Sendable {
     }
 }
 
+public struct RearCameraConfiguration: Codable, Equatable, Sendable {
+    public enum Source: String, Codable, CaseIterable, Sendable {
+        case image, device, off
+    }
+
+    public var source: Source
+    public var image: String?
+    public var device: String?
+
+    public init(source: Source = .image, image: String? = nil, device: String? = nil) {
+        self.source = source
+        self.image = image
+        self.device = device
+    }
+
+    public var imagePath: String? {
+        guard source == .image, let image, !image.isEmpty else { return nil }
+        return image
+    }
+
+    public var requiresCameraOption: Bool { source != .image || imagePath != nil }
+}
+
 public struct GPSConfiguration: Codable, Equatable, Sendable {
     public var enabled = false
     public var latitude = 37.5665
@@ -77,7 +100,7 @@ public struct BoardADC: Codable, Equatable, Sendable {
 /// A USB redirection device to attach at QEMU launch time, backed by an
 /// already-listening supervisor socket. Missing at boot means the VM boots
 /// fine without it.
-public struct LaunchPassthrough: Sendable {
+public struct LaunchPassthrough: Codable, Sendable {
     public let socketPath: String
     public let chardevID: String
     public let deviceID: String
@@ -98,6 +121,7 @@ public struct QEMUMachine: Sendable {
     public static let emmc = "gen5w-emmc-state"
 
     public let cpus: Int
+    public let fastMode: Bool
     public let consoleGPIO: String
     public let displayStrap: Bool
     public let micom: Bool
@@ -110,6 +134,7 @@ public struct QEMUMachine: Sendable {
     public let audioRate: Int
     public let audioBackend: String
     public let microphoneSource: String?
+    public let rearCamera: RearCameraConfiguration
     public let pulseServer: String?
     public let boardADC: BoardADC
     public let gps: GPSConfiguration
@@ -123,11 +148,13 @@ public struct QEMUMachine: Sendable {
                 audioPath: AudioPath = .off, audioInputs: AudioInputs = .both,
                 audioRate: Int = 44100, audioBackend: String = "none",
                 microphoneSource: String? = nil, pulseServer: String? = nil,
+                rearCamera: RearCameraConfiguration = RearCameraConfiguration(),
                 boardADC: BoardADC = BoardADC(),
                 gps: GPSConfiguration = GPSConfiguration(),
                 micomVehicleCode: UInt8 = 0xbd, micomCountryCode: UInt8 = 0x06,
-                micomADCSample: Int = 512, micomVariant: String? = nil) {
+                micomADCSample: Int = 512, micomVariant: String? = nil, fastMode: Bool = false) {
         self.cpus = cpus
+        self.fastMode = fastMode
         self.consoleGPIO = consoleGPIO
         self.displayStrap = displayStrap
         self.micom = micom
@@ -140,6 +167,7 @@ public struct QEMUMachine: Sendable {
         self.audioRate = audioRate
         self.audioBackend = audioBackend
         self.microphoneSource = microphoneSource
+        self.rearCamera = rearCamera
         self.pulseServer = pulseServer
         self.boardADC = boardADC
         self.gps = gps
@@ -164,6 +192,7 @@ public struct QEMUMachine: Sendable {
             settings["audio_path"] = audioPath.rawValue
             settings["audio_rate"] = String(audioRate)
         }
+        if rearCamera.source == .off { settings["rear_camera"] = "off" }
         if gps.enabled {
             settings["gps"] = "true"
             settings["gps_latitude"] = String(gps.latitude)
@@ -201,6 +230,9 @@ public struct QEMUMachine: Sendable {
             "diagnostic-micom=\(onOff(micom))", "pause-tzc-violation=\(onOff(pauseTZC))",
             "r5-otp=\(option(otp.path))", "r5-otp-persistent=on"
         ]
+#if os(macOS) && arch(arm64)
+        if fastMode { machine.append("fast-mode=on") }
+#endif
         if audioPath != .off {
             machine += [
                 "audio-path=\(audioPath.rawValue)",
@@ -209,6 +241,16 @@ public struct QEMUMachine: Sendable {
         }
         if microphoneSource != nil { machine.append("microphone-audiodev=gen5w-microphone") }
         if audioPath != .off || microphoneSource != nil { machine.append("audio-rate=\(audioRate)") }
+        switch rearCamera.source {
+        case .image:
+            if let path = rearCamera.imagePath {
+                machine.append("rear-camera-image=\(option(path))")
+            }
+        case .device:
+            machine.append("rear-camera-device=\(option(rearCamera.device ?? ""))")
+        case .off:
+            machine.append("rear-camera=off")
+        }
         if gps.enabled {
             machine += [
                 "gps=on", "gps-latitude=\(gps.latitude)",

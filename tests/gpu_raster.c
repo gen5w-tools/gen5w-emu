@@ -96,6 +96,48 @@ static void linear_expected(unsigned x0,unsigned y0,unsigned x1,unsigned y1) {
         assert(gpu_u32(at(VA+0x8000)+y*272+x*4)==expected);
     }
 }
+
+static void stencil_mask_and_writeback(void)
+{
+    fixture();
+    uint8_t *state = at(VA + 0x1000), *blend = state + 64;
+    uint8_t original_blend[16];
+    memcpy(original_blend, blend, sizeof(original_blend));
+    memset(blend, 0, sizeof(original_blend));
+    gpu_put32(blend + 8, 3); /* Blend Off. */
+    gpu_put32(state + 36, 0x00010101); /* Enable stencil; write bit 0. */
+    gpu_put32(state + 40, 0x02070101); /* Always, replace on depth pass. */
+    gpu_put32(state + 44, 0x02070101);
+    gpu_put32(at(VA + 0x311c), 31 | 31 << 16);
+    GPUExec e = context();
+    assert(tiler(&e) == 1);
+
+    memcpy(blend, original_blend, sizeof(original_blend));
+    gpu_put32(state + 40, 0x00020101); /* Equal on bit 0, keep on both outcomes. */
+    gpu_put32(state + 44, 0x00020101);
+    gpu_put32(at(VA + 0x311c), 63 | 31 << 16);
+    e = context();
+    assert(tiler(&e) == 1);
+
+    uint8_t *fb = at(VA + 0x6000);
+    memmove(fb + 192, fb + 128, 64);
+    memset(fb + 128, 0, 64);
+    gpu_put32(fb + 48, (1u << 29) | (1u << 21) | (1u << 8) | 0x80);
+    gpu_put32(fb + 140, 0x00140400); /* Clean U-interleaved X24S8. */
+    put64(fb + 160, VA + 0xb000);
+    gpu_put32(fb + 168, 64 * 64);
+    put64(at(VA + 0x128), (VA + 0x6000) | 3);
+    e = context();
+    assert(fragment(&e) == 1);
+    linear_expected(0, 0, 32, 32);
+    for (unsigned y = 0; y < 32; y++) {
+        for (unsigned x = 0; x < 64; x++) {
+            size_t offset = (y / 16 * 4 + x / 16) * 1024 + gpu_u_order(x, y) * 4;
+            uint32_t expected = (x < 32 ? 0x81000000 : 0x80000000) | 0xa5a5a5;
+            assert(gpu_u32(at(VA + 0xb000) + offset) == expected);
+        }
+    }
+}
 /* Independently assembled store shader: construct packed half colors and
  * write through a SHADDXL address. The later triangle reads these uniforms. */
 static uint32_t point_tiler(GPUExec *e, uint64_t destination, bool wide) {
@@ -775,6 +817,7 @@ int main(int argc, char **argv) {
     /* A separate submission retains the opaque tiler intermediate. */
     e=context();assert(fragment(&e)==1 && e.raster_pixels==64*32 && e.bytes_written==64*32*4+4);
     linear_expected(0,0,64,32);assert(!gpu_pipeline_pending(&pipeline));
+    stencil_mask_and_writeback();
     /* Fixed-function source-over of half-alpha red on the clear color.
      * RGB = destination + (source-destination)*source alpha; alpha likewise. */
     fixture();

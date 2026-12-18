@@ -28,7 +28,7 @@ process.
 | Host | Requirements |
 | --- | --- |
 | macOS | To run: Apple Silicon, macOS 13 or later. To build: Swift/Xcode command-line tools, Rust 1.91 or later. |
-| Linux | To run: AArch64 or x86-64. To build: Go 1.25 or later, Rust 1.91 or later. |
+| Linux | To run: AArch64 or x86-64. To build: Swift 6.2 or later, Rust 1.91 or later. |
 
 Firmware, update packages, encryption keys, and proprietary OEM R5 boot ROMs are
 not included. The default Rust boot stub supports ordinary non-secure images;
@@ -124,6 +124,7 @@ against a VM or disk you want to preserve.
 
 - [Architecture, status, and repository layout](docs/ARCHITECTURE.md)
 - [macOS app](supervisor/macOS/README.md)
+- [Shared VM supervisor and MCP setup](docs/SUPERVISOR-MCP.md)
 - [Linux supervisor](supervisor/linux/README.md)
 - [Writable host-folder USB storage](docs/HOST-FOLDER-USB.md)
 - [MICOM companion](runtime/micom/README.md)

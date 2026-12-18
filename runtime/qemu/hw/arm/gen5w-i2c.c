@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Generic controllers have no attached slaves and complete with NACK.
+/*
+ * Unattached slave addresses complete with NACK.
  * Zero reset is profiled/unmeasured, not silicon evidence.
  * i2c-tcc.c deliberately accesses TR1 at +0x24 for core > 3 despite
  * DT resource 0 size 0x1c. ARM ioremap page rounding permits this access.
@@ -67,6 +68,10 @@ struct Gen5WI2C {
     uint8_t serdes_echo_val[1024];
     uint8_t serdes_echo_used[1024];
     bool serdes_miss_logged[1024];
+    bool rear_camera;
+    bool camera_selected, camera_reading, camera_index_next;
+    uint8_t camera_index;
+    uint8_t camera_regs[256];
     qemu_irq touch_irq;
     qemu_irq irq[4];
     QEMUTimer touch_irq_timer;
@@ -116,9 +121,10 @@ static void touch_update_irq(Gen5WI2C *s)
     unsigned delay = 0;
 
     qemu_set_irq(s->touch_irq, pending);
-    if (pending) {
-        delay = 16;
-    } else if (enabled && level < ARRAY_SIZE(alive_ms)) {
+    /* One edge per unread report. The GIC latches edges while the guest
+     * masks the input; a retry pulse can queue a second handler after the
+     * first has drained the report. */
+    if (enabled && !pending && level < ARRAY_SIZE(alive_ms)) {
         delay = alive_ms[level];
     }
     if (delay) {
@@ -133,10 +139,7 @@ static void touch_irq_tick(void *opaque)
 {
     Gen5WI2C *s = opaque;
 
-    if (s->touch_count) {
-        /* The guest can mask the falling-edge IRQ during reinitialization. */
-        qemu_irq_lower(s->touch_irq);
-    } else {
+    if (!s->touch_count && s->touch_regs[TOUCH_INTERRUPT_CONTROL]) {
         /* Type 8 tells the SiW driver's alive monitor the IC is running. */
         uint8_t *report = s->touch_reports + s->touch_head * TOUCH_REPORT_SIZE;
         memset(report, 0, TOUCH_REPORT_SIZE);
@@ -288,6 +291,65 @@ static unsigned serdes_slot(Gen5WI2C *s, uint32_t key)
         }
     }
     return first;
+}
+
+/*
+ * TW9990 serial register protocol, datasheet sections Serial Host Interface
+ * and Control Registers. The virtual video input is locked to NTSC-M.
+ */
+static void camera_reset_registers(Gen5WI2C *s)
+{
+    static const uint8_t defaults[256] = {
+        [0x01] = 0x68, /* HLOCK, SLOCK, VLOCK */
+        [0x02] = 0x40, [0x03] = 0x24, [0x07] = 0x02, [0x08] = 0x12,
+        [0x09] = 0xf0, [0x0a] = 0x10, [0x0b] = 0xd0,
+        [0x11] = 0x64, [0x13] = 0x80, [0x14] = 0x80,
+        [0x1c] = 0x07, [0x1d] = 0x7f,
+    };
+    memcpy(s->camera_regs, defaults, sizeof(defaults));
+}
+
+static bool camera_transfer(Gen5WI2C *s, uint32_t *words, uint32_t cmd)
+{
+    uint8_t tx = words[2];
+    bool ack;
+
+    if (cmd & 0x80) {
+        s->camera_selected = (tx & 0xfe) == 0x88;
+        s->camera_reading = tx & 1;
+        s->camera_index_next = !s->camera_reading;
+        ack = s->camera_selected;
+    } else if ((cmd & 0x20) && s->camera_selected && s->camera_reading) {
+        words[4] = s->camera_regs[s->camera_index];
+        s->camera_index += !(s->camera_regs[3] & 0x10);
+        ack = true;
+    } else if ((cmd & 0x10) && s->camera_selected && !s->camera_reading) {
+        if (s->camera_index_next) {
+            s->camera_index = tx;
+            s->camera_index_next = false;
+        } else {
+            uint8_t reg = s->camera_index;
+
+            if (reg == 6 && (tx & 0x80)) {
+                camera_reset_registers(s);
+            } else if (reg > 1) {
+                if (reg == 0x1c) {
+                    tx &= 0x0f; /* Standard detection is idle, NTSC-M. */
+                } else if (reg == 0x1d) {
+                    tx &= 0x7f; /* Self-clearing ATSTART. */
+                }
+                s->camera_regs[reg] = tx;
+            }
+            s->camera_index += !(s->camera_regs[3] & 0x10);
+        }
+        ack = true;
+    } else {
+        ack = (cmd & 0x40) && s->camera_selected;
+    }
+    if (cmd & 0x40) {
+        s->camera_selected = false;
+    }
+    return ack;
 }
 
 static void controller_update_irq(Gen5WI2C *s)
@@ -445,13 +507,20 @@ complete:
         return;
     }
     if (offset == 0x0c) {
-        /* Vendor i2c.c CMD[7:4] self-clear on completion; SR[7] is
-         * RXACK (NACK), SR[1] TIP, SR[0] interrupt pending. No slaves.
-         * Synchronous timing; no bus activity is claimed as an ACK. */
+        /*
+         * Vendor i2c.c CMD[7:4] self-clear on completion; SR[7] is
+         * RXACK (NACK), SR[1] TIP, SR[0] interrupt pending.
+         */
         words[3] = value & 8;
         if (value & 1) { words[5] &= ~1u; }
-        if (value & 0xf0) { words[5] = 0x81; }
-        if (value & 0x20) { words[4] = 0xff; }
+        if (value & 0xf0) {
+            bool ack = s->rear_camera && w->bus == 3 &&
+                       camera_transfer(s, words, value);
+            words[5] = ack ? 0x01 : 0x81;
+            if (!ack && (value & 0x20)) {
+                words[4] = 0xff;
+            }
+        }
         controller_update_irq(s);
         return;
     }
@@ -498,10 +567,18 @@ static void touch_reset(Gen5WI2C *s)
     touch_update_irq(s);
 }
 
+static void camera_reset(Gen5WI2C *s)
+{
+    camera_reset_registers(s);
+    s->camera_selected = s->camera_reading = s->camera_index_next = false;
+    s->camera_index = 0;
+}
+
 static void i2c_reset(DeviceState *dev)
 {
     Gen5WI2C *s = GEN5W_I2C(dev);
     touch_reset(s);
+    camera_reset(s);
     memset(s->words, 0, sizeof(s->words));
     memset(s->tr1_words, 0, sizeof(s->tr1_words));
     memset(s->port_words, 0, sizeof(s->port_words));
@@ -520,6 +597,9 @@ static void i2c_reset(DeviceState *dev)
 static int i2c_post_load(void *opaque, int version)
 {
     Gen5WI2C *s = opaque;
+    if (version < 5) {
+        camera_reset(s);
+    }
     if (version < 3) {
         touch_reset(s);
     }
@@ -533,7 +613,7 @@ static int i2c_post_load(void *opaque, int version)
 
 static const VMStateDescription i2c_vmstate = {
     .name = TYPE_GEN5W_I2C,
-    .version_id = 4,
+    .version_id = 5,
     .post_load = i2c_post_load,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
@@ -561,6 +641,11 @@ static const VMStateDescription i2c_vmstate = {
         VMSTATE_UINT8_V(touch_head, Gen5WI2C, 3),
         VMSTATE_UINT8_V(touch_count, Gen5WI2C, 3),
         VMSTATE_BUFFER_V(touch_reports, Gen5WI2C, 3),
+        VMSTATE_BUFFER_V(camera_regs, Gen5WI2C, 5),
+        VMSTATE_UINT8_V(camera_index, Gen5WI2C, 5),
+        VMSTATE_BOOL_V(camera_selected, Gen5WI2C, 5),
+        VMSTATE_BOOL_V(camera_reading, Gen5WI2C, 5),
+        VMSTATE_BOOL_V(camera_index_next, Gen5WI2C, 5),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -607,6 +692,7 @@ static void i2c_unrealize(DeviceState *dev)
 }
 
 static const Property i2c_properties[] = {
+    DEFINE_PROP_BOOL("rear-camera", Gen5WI2C, rear_camera, false),
     DEFINE_PROP_BOOL("empty-bus", Gen5WI2C, empty_bus, false),
     DEFINE_PROP_BOOL("serdes-strap", Gen5WI2C, serdes_strap, false),
 };

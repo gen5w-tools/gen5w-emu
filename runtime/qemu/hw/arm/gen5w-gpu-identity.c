@@ -6,6 +6,7 @@
  * The entire 0x4000 aperture owns its holes.
  */
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
@@ -77,6 +78,37 @@ enum {
     MMU_BUS_ERROR_AS0 = 1u << 16,
 };
 
+typedef enum GPUObservation {
+    GPU_OBSERVE_OFF,
+    GPU_OBSERVE_START,
+    GPU_OBSERVE_COMPLETION,
+    GPU_OBSERVE_FAULT,
+} GPUObservation;
+
+typedef struct GPUCapturePage {
+    uint64_t address;
+    uint8_t bytes[4096];
+} GPUCapturePage;
+
+typedef struct GPUCapture {
+    uint64_t submission;
+    uint64_t epoch;
+    uint64_t head;
+    unsigned slot;
+    unsigned limit;
+    uint32_t config;
+    uint32_t as0[6];
+    uint32_t result;
+    uint64_t terminal_head;
+    uint64_t bytes_written;
+    uint8_t header[32];
+    bool header_valid;
+    bool truncated;
+    GPtrArray *pages;
+    GHashTable *seen;
+    GPUObservation phase;
+} GPUCapture;
+
 typedef struct GPUJob {
     GPUExec exec;
     uint64_t head;
@@ -85,7 +117,15 @@ typedef struct GPUJob {
     uint32_t result;
     uint32_t stop_status;
     QemuMutex *framebuffer_lock;
+    GPUCapture *capture;
 } GPUJob;
+
+typedef enum GPUMMUWait {
+    GPU_MMU_IDLE,
+    GPU_MMU_PENDING,
+    GPU_MMU_PUBLISHED,
+    GPU_MMU_RETRY,
+} GPUMMUWait;
 
 struct Gen5WGPUIdentity {
     SysBusDevice parent_obj;
@@ -141,9 +181,14 @@ struct Gen5WGPUIdentity {
     QemuMutex worker_lock;
     QemuCond worker_wake;
     GPUJob *worker_job;
-    bool worker_stop;
-    QEMUBH *complete_bh;
+    bool worker_stop, worker_draining;
+    GPUMMUWait mmu_wait; /* Protected by worker_lock. */
+    QEMUBH *complete_bh, *mmu_bh;
     VMChangeStateEntry *vm_change;
+    GPUObservation observe_mode;
+    unsigned observe_slot, observe_hits, observe_limit, observe_page;
+    uint64_t observe_epoch, submission_sequence;
+    GPUCapture *observed;
     uint32_t debug_fault_slot; /* Host observer: 3 disables; 4 selects any slot. */
     qemu_irq gpu_irq;
     qemu_irq job_irq;
@@ -257,6 +302,7 @@ typedef struct GPUHostMemory {
     bool mapped[2];
     QemuMutex *framebuffer_lock;
     GPUJob *job;
+    Gen5WGPUIdentity *worker_device;
 } GPUHostMemory;
 
 QemuMutex *gen5w_gpu_framebuffer_lock(DeviceState *gpu)
@@ -278,6 +324,28 @@ static uint32_t gpu_stop_status(void *opaque)
 {
     GPUHostMemory *host = opaque;
     return qatomic_read(&host->job->stop_status);
+}
+
+static bool gpu_retry_translation(void *opaque)
+{
+    GPUHostMemory *host = opaque;
+    Gen5WGPUIdentity *s = host->worker_device;
+    if (!s) { return false; }
+    QEMU_LOCK_GUARD(&s->worker_lock);
+    if (s->worker_draining || gpu_stop_status(host) == JS_TERMINATED) {
+        return false;
+    }
+    s->mmu_wait = GPU_MMU_PENDING;
+    qemu_bh_schedule(s->mmu_bh);
+    qemu_cond_broadcast(&s->worker_wake);
+    while (s->mmu_wait != GPU_MMU_RETRY && !s->worker_draining &&
+           gpu_stop_status(host) != JS_TERMINATED) {
+        qemu_cond_wait(&s->worker_wake, &s->worker_lock);
+    }
+    bool retry = s->mmu_wait == GPU_MMU_RETRY && !s->worker_draining &&
+                 gpu_stop_status(host) != JS_TERMINATED;
+    s->mmu_wait = GPU_MMU_IDLE;
+    return retry;
 }
 
 static void gpu_physical_end(void *opaque)
@@ -314,10 +382,52 @@ static MemoryRegionCache *gpu_physical_ram(void *opaque, uint64_t pa,
     return NULL;
 }
 
+static void gpu_capture_free(GPUCapture *capture)
+{
+    if (capture) {
+        g_hash_table_unref(capture->seen);
+        g_ptr_array_unref(capture->pages);
+        g_free(capture);
+    }
+}
+
+static void gpu_capture_memory(GPUHostMemory *host, uint64_t pa, size_t size)
+{
+    GPUCapture *capture = host->job->capture;
+    if (!capture || capture->truncated) {
+        return;
+    }
+    for (uint64_t page = pa & ~4095ULL; page < pa + size; page += 4096) {
+        if (g_hash_table_contains(capture->seen, &page)) {
+            continue;
+        }
+        hwaddr offset;
+        MemoryRegionCache *cache = gpu_physical_ram(host, page, 4096, &offset);
+        if (!cache || capture->pages->len == capture->limit) {
+            capture->truncated = true;
+            return;
+        }
+        GPUCapturePage *data = g_new(GPUCapturePage, 1);
+        data->address = page;
+        if (address_space_read_cached(cache, offset, data->bytes,
+                                      sizeof(data->bytes)) != MEMTX_OK) {
+            g_free(data);
+            capture->truncated = true;
+            return;
+        }
+        g_ptr_array_add(capture->pages, data);
+        g_hash_table_add(capture->seen, &data->address);
+    }
+}
+
 static bool gpu_physical_check(void *opaque, uint64_t pa, size_t size, bool write)
 {
     hwaddr offset;
-    return gpu_physical_ram(opaque, pa, size, &offset) != NULL;
+    if (!gpu_physical_ram(opaque, pa, size, &offset)) {
+        return false;
+    }
+    gpu_capture_memory(opaque, pa, size);
+    return true;
 }
 
 static bool gpu_physical_io(void *opaque, uint64_t pa, void *data, size_t size,
@@ -326,6 +436,7 @@ static bool gpu_physical_io(void *opaque, uint64_t pa, void *data, size_t size,
     hwaddr offset;
     MemoryRegionCache *cache = gpu_physical_ram(opaque, pa, size, &offset);
     if (!cache) { return false; }
+    gpu_capture_memory(opaque, pa, size);
     /* Cache mappings live only for this submission.
      * QEMU owns their host pointers. Cached writes still invalidate CPU code
      * and dirty RAM for display/migration observers, just like ordinary DMA. */
@@ -340,7 +451,53 @@ static bool gpu_physical_io(void *opaque, uint64_t pa, void *data, size_t size,
     return true;
 }
 
-static void gpu_run(GPUJob *job)
+static void gpu_capture_header(GPUJob *job, GPUHostMemory *host)
+{
+    GPUCapture *capture = job->capture;
+    if (capture) {
+        /* Use a private translation cache. Observation must leave the real
+         * executor's TLB and fault fields untouched. */
+        GPUExec probe = { .io = gpu_physical_io, .opaque = host,
+                          .tt = job->exec.tt };
+        if (!(probe.tt >> 40) && !(probe.tt & 4095) &&
+            (job->transcfg & 15) == 6) {
+            capture->header_valid =
+                gpu_memory(&probe, job->head, capture->header,
+                           sizeof(capture->header), false);
+        }
+    }
+}
+
+static GPUCapture *gpu_capture_new(Gen5WGPUIdentity *s, GPUJob *job, unsigned slot)
+{
+    GPUCapture *capture = g_new0(GPUCapture, 1);
+    capture->submission = s->submission_sequence;
+    capture->epoch = s->observe_epoch;
+    capture->head = job->head;
+    capture->slot = slot;
+    capture->limit = s->observe_limit;
+    capture->config = job->config;
+    capture->phase = s->observe_mode;
+    memcpy(capture->as0, s->as_applied, sizeof(capture->as0));
+    capture->pages = g_ptr_array_new_with_free_func(g_free);
+    capture->seen = g_hash_table_new(g_int64_hash, g_int64_equal);
+    return capture;
+}
+
+static void gpu_observation_stop(Gen5WGPUIdentity *s, GPUJob *job)
+{
+    gpu_capture_free(s->observed);
+    s->observed = job->capture;
+    job->capture = NULL;
+    s->observe_mode = GPU_OBSERVE_OFF;
+    s->debug_hold = true;
+    qemu_system_debug_request();
+    if (current_cpu) {
+        cpu_exit(current_cpu);
+    }
+}
+
+static void gpu_run(GPUJob *job, Gen5WGPUIdentity *worker_device)
 {
     GPUExec *exec = &job->exec;
     if ((job->transcfg & 15) != 6 || (exec->tt >> 40) || (exec->tt & 4095)) {
@@ -350,7 +507,9 @@ static void gpu_run(GPUJob *job)
         GPUHostMemory *host = g_new0(GPUHostMemory, 1);
         host->framebuffer_lock = job->framebuffer_lock;
         host->job = job;
+        host->worker_device = worker_device;
         exec->opaque = host;
+        gpu_capture_header(job, host);
         job->result = gpu_execute(exec, &job->head, job->config);
         gpu_physical_end(exec->opaque);
     }
@@ -368,7 +527,7 @@ static void *gpu_worker(void *opaque)
         }
         GPUJob *job = s->worker_job;
         qemu_mutex_unlock(&s->worker_lock);
-        gpu_run(job);
+        gpu_run(job, s);
         qemu_mutex_lock(&s->worker_lock);
         s->worker_job = NULL;
         qemu_bh_schedule(s->complete_bh);
@@ -379,9 +538,47 @@ static void *gpu_worker(void *opaque)
     return NULL;
 }
 
+static void gpu_publish_mmu_fault(Gen5WGPUIdentity *s, const GPUExec *exec)
+{
+    s->as_fault[0] = exec->fault_status;
+    s->as_fault[1] = exec->fault_va;
+    s->as_fault[2] = exec->fault_va >> 32;
+    s->as_fault_extra[0] = exec->fault_extra;
+    s->as_fault_extra[1] = exec->fault_extra >> 32;
+    s->as_fault_type = exec->fault_type;
+    s->mmu_irq_pending |= exec->fault_type == GPU_FAULT_BUS ?
+                          MMU_BUS_ERROR_AS0 : MMU_PAGE_FAULT_AS0;
+}
+
+static void gpu_mmu_interrupt(void *opaque)
+{
+    Gen5WGPUIdentity *s = opaque;
+    QEMU_LOCK_GUARD(&s->worker_lock);
+    if (s->mmu_wait == GPU_MMU_PENDING) {
+        const GPUExec *exec = &s->worker_job->exec;
+        gpu_publish_mmu_fault(s, exec);
+        s->mmu_wait = GPU_MMU_PUBLISHED;
+        identity_update_irq(s);
+        qemu_log_mask(LOG_UNIMP, "gen5w-gpu-as: demand fault status=0x%x "
+                      "va=0x%" PRIx64 "\n", exec->fault_status, exec->fault_va);
+    }
+}
+
+static void gpu_mmu_retry(Gen5WGPUIdentity *s)
+{
+    QEMU_LOCK_GUARD(&s->worker_lock);
+    /* KBase updates the page table, clears the interrupt, then issues the
+     * AS command that releases the stalled transaction. */
+    if (s->mmu_wait == GPU_MMU_PUBLISHED &&
+        !(s->mmu_irq_pending & MMU_PAGE_FAULT_AS0)) {
+        s->mmu_wait = GPU_MMU_RETRY;
+        qemu_cond_broadcast(&s->worker_wake);
+    }
+}
+
 static void gpu_publish_result(Gen5WGPUIdentity *s, unsigned slot)
 {
-    const GPUJob *job = &s->jobs[slot];
+    GPUJob *job = &s->jobs[slot];
     const GPUExec *exec = &job->exec;
     uint64_t head = job->head;
     uint32_t result = job->result;
@@ -391,14 +588,7 @@ static void gpu_publish_result(Gen5WGPUIdentity *s, unsigned slot)
     s->js_status[slot] = result == 1 ? 0 : result;
     s->job_irq_pending |= 1u << (slot + (result == 1 ? 0 : 16));
     if (exec->fault_status) {
-        s->as_fault[0] = exec->fault_status;
-        s->as_fault[1] = exec->fault_va;
-        s->as_fault[2] = exec->fault_va >> 32;
-        s->as_fault_extra[0] = exec->fault_extra;
-        s->as_fault_extra[1] = exec->fault_extra >> 32;
-        s->as_fault_type = exec->fault_type;
-        s->mmu_irq_pending |= exec->fault_type == GPU_FAULT_BUS ?
-                              MMU_BUS_ERROR_AS0 : MMU_PAGE_FAULT_AS0;
+        gpu_publish_mmu_fault(s, exec);
     }
     qemu_log_mask(LOG_UNIMP, "gen5w-gpu-exec: slot=%u result=0x%x "
                   "head=0x%" PRIx64 " bytes-written=%" PRIu64
@@ -425,6 +615,20 @@ static void gpu_publish_result(Gen5WGPUIdentity *s, unsigned slot)
                       slot, exec->fault_status, exec->fault_va, result);
     }
     identity_update_irq(s);
+    if (job->capture) {
+        GPUCapture *capture = job->capture;
+        if (capture->epoch == s->observe_epoch &&
+            (s->observe_mode == GPU_OBSERVE_COMPLETION ||
+             (s->observe_mode == GPU_OBSERVE_FAULT && result >= 0x40)) &&
+            --s->observe_hits == 0) {
+            capture->result = result;
+            capture->terminal_head = head;
+            capture->bytes_written = exec->bytes_written;
+            gpu_observation_stop(s, job);
+        }
+        gpu_capture_free(job->capture);
+        job->capture = NULL;
+    }
     if (result >= 0x40 && (slot == s->debug_fault_slot || s->debug_fault_slot == 4)) {
         s->debug_hold = true;
         /* Stop after publishing the real fault and IRQ. No successful job
@@ -461,20 +665,37 @@ static void gpu_complete(void *opaque)
     }
 }
 
-static void gpu_wait_worker(Gen5WGPUIdentity *s)
+static bool gpu_wait_worker(Gen5WGPUIdentity *s, bool discard)
 {
     QEMU_LOCK_GUARD(&s->worker_lock);
+    if (discard) {
+        s->worker_draining = true;
+        qemu_cond_broadcast(&s->worker_wake);
+    }
     while (s->worker_job) {
+        /* The stopped guest cannot service an MMU IRQ. Keep the job parked
+         * until resume. The existing pre-save guard rejects queued jobs. */
+        if (!discard && (s->mmu_wait == GPU_MMU_PENDING ||
+                         s->mmu_wait == GPU_MMU_PUBLISHED)) {
+            return false;
+        }
         qemu_cond_wait(&s->worker_wake, &s->worker_lock);
     }
+    s->worker_draining = false;
+    qemu_bh_cancel(s->mmu_bh);
     qemu_bh_cancel(s->complete_bh);
+    return true;
 }
 
 static void gpu_discard_queue(Gen5WGPUIdentity *s)
 {
-    gpu_wait_worker(s);
+    gpu_wait_worker(s, true);
     s->queued = 0;
     s->debug_hold = false;
+    for (unsigned i = 0; i < JS_SLOTS; i++) {
+        gpu_capture_free(s->jobs[i].capture);
+        s->jobs[i].capture = NULL;
+    }
 }
 
 static void gpu_vm_change(void *opaque, bool running, RunState state)
@@ -485,7 +706,7 @@ static void gpu_vm_change(void *opaque, bool running, RunState state)
         gpu_dispatch(s);
     } else if (!running) {
         while (s->queued && !s->debug_hold) {
-            gpu_wait_worker(s);
+            if (!gpu_wait_worker(s, false)) { break; }
             gpu_complete(s);
         }
     }
@@ -507,6 +728,7 @@ static void gpu_start(Gen5WGPUIdentity *s, unsigned slot)
             .check = gpu_physical_check,
             .framebuffer_write = gpu_framebuffer_write,
             .stop_status = gpu_stop_status,
+            .retry_translation = gpu_retry_translation,
             .tt = s->as_applied[0] | (uint64_t)s->as_applied[1] << 32,
         },
         .head = next[0] | (uint64_t)next[1] << 32,
@@ -524,10 +746,24 @@ static void gpu_start(Gen5WGPUIdentity *s, unsigned slot)
     qemu_log_mask(LOG_UNIMP, "gen5w-gpu-submit: t=%" PRIu64 " slot=%u head=0x%" PRIx64 "\n",
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), slot, job->head);
 
+    s->submission_sequence++;
+    if (s->observe_mode != GPU_OBSERVE_OFF && slot == s->observe_slot) {
+        if (s->observe_mode != GPU_OBSERVE_START) {
+            job->capture = gpu_capture_new(s, job, slot);
+        } else if (--s->observe_hits == 0) {
+            GPUHostMemory *host = g_new0(GPUHostMemory, 1);
+            host->job = job;
+            job->capture = gpu_capture_new(s, job, slot);
+            gpu_capture_header(job, host);
+            gpu_physical_end(host);
+            gpu_observation_stop(s, job);
+        }
+    }
+
     /* Paused MMIO diagnostics execute at the register boundary. Running
      * guests never hold the BQL while the software renderer runs. */
     if (!runstate_is_running() && !s->queued && !s->debug_hold) {
-        gpu_run(job);
+        gpu_run(job, NULL);
         gpu_publish_result(s, slot);
         return;
     }
@@ -744,6 +980,8 @@ static MemTxResult identity_write(void *opaque, hwaddr offset, uint64_t value,
             (value < 4 || (value >= 6) == !!(job->config & JS_CHAIN_FLAG))) {
             if (value & 1) {
                 qatomic_set(&job->stop_status, JS_TERMINATED);
+                QEMU_LOCK_GUARD(&s->worker_lock);
+                qemu_cond_broadcast(&s->worker_wake);
             } else {
                 qatomic_cmpxchg(&job->stop_status, 0, JS_STOPPED);
             }
@@ -797,8 +1035,9 @@ static MemTxResult identity_write(void *opaque, hwaddr offset, uint64_t value,
                 break;
             case 3: /* UNLOCK */
             case 4: /* FLUSH_PT */
-            case 5: /* FLUSH_MEM: no caches or outstanding GPU accesses. */
+            case 5: /* FLUSH_MEM */
                 s->as_locked = false;
+                gpu_mmu_retry(s);
                 break;
             default:
                 qemu_log_mask(LOG_GUEST_ERROR, "gen5w-gpu-as: rejected command "
@@ -1126,6 +1365,7 @@ static void identity_realize(DeviceState *dev, Error **errp)
     qemu_mutex_init(&s->framebuffer_lock);
     qemu_cond_init(&s->worker_wake);
     s->complete_bh = qemu_bh_new(gpu_complete, s);
+    s->mmu_bh = qemu_bh_new(gpu_mmu_interrupt, s);
     s->vm_change = qemu_add_vm_change_state_handler(gpu_vm_change, s);
     s->worker_stop = false;
 #ifdef GEN5W_GPU_METAL
@@ -1141,6 +1381,7 @@ static void identity_unrealize(DeviceState *dev)
     Gen5WGPUIdentity *s = GEN5W_GPU_IDENTITY(dev);
     qemu_del_vm_change_state_handler(s->vm_change);
     gpu_discard_queue(s);
+    g_clear_pointer(&s->observed, gpu_capture_free);
     WITH_QEMU_LOCK_GUARD(&s->worker_lock) {
         s->worker_stop = true;
         qemu_cond_signal(&s->worker_wake);
@@ -1151,6 +1392,7 @@ static void identity_unrealize(DeviceState *dev)
     s->metal = NULL;
 #endif
     qemu_bh_delete(s->complete_bh);
+    qemu_bh_delete(s->mmu_bh);
     qemu_cond_destroy(&s->worker_wake);
     qemu_mutex_destroy(&s->worker_lock);
     qemu_mutex_destroy(&s->framebuffer_lock);
@@ -1161,6 +1403,96 @@ static const Property identity_properties[] = {
     DEFINE_PROP_UINT32("debug-fault-slot", Gen5WGPUIdentity, debug_fault_slot, 3),
 };
 
+static void gpu_observer_set(Object *obj, const char *value, Error **errp)
+{
+    Gen5WGPUIdentity *s = GEN5W_GPU_IDENTITY(obj);
+    if (!strcmp(value, "off")) {
+        s->observe_mode = GPU_OBSERVE_OFF;
+        s->observe_epoch++;
+        g_clear_pointer(&s->observed, gpu_capture_free);
+        return;
+    }
+    char mode[16];
+    unsigned slot, hits, limit;
+    char trailing;
+    if (sscanf(value, "%15[^:]:%u:%u:%u%c", mode, &slot, &hits, &limit,
+               &trailing) != 4 ||
+        slot >= JS_SLOTS || !hits || hits > 10000 || !limit || limit > 2048) {
+        error_setg(errp, "Use phase:slot:hits:page-limit (1–2048 pages)");
+        return;
+    }
+    GPUObservation phase;
+    if (!strcmp(mode, "start")) {
+        phase = GPU_OBSERVE_START;
+    } else if (!strcmp(mode, "completion")) {
+        phase = GPU_OBSERVE_COMPLETION;
+    } else if (!strcmp(mode, "fault")) {
+        phase = GPU_OBSERVE_FAULT;
+    } else {
+        error_setg(errp, "Unknown GPU observation phase");
+        return;
+    }
+    s->observe_epoch++;
+    g_clear_pointer(&s->observed, gpu_capture_free);
+    s->observe_mode = phase;
+    s->observe_slot = slot;
+    s->observe_hits = hits;
+    s->observe_limit = limit;
+    s->observe_page = 0;
+}
+
+static char *gpu_observer_receipt(Object *obj, Error **errp)
+{
+    Gen5WGPUIdentity *s = GEN5W_GPU_IDENTITY(obj);
+    GPUCapture *c = s->observed;
+    if (!c) {
+        return g_strdup("");
+    }
+    g_autofree char *header = c->header_valid ?
+        g_base64_encode(c->header, sizeof(c->header)) : g_strdup("");
+    return g_strdup_printf(
+        "{\"submission\":%" PRIu64 ",\"slot\":%u,\"head_va\":\"0x%" PRIx64
+        "\",\"config\":\"0x%x\",\"result\":%u,\"terminalHead\":\"0x%" PRIx64
+        "\",\"bytesWritten\":%" PRIu64 ",\"header\":\"%s\",\"pages\":%u,"
+        "\"truncated\":%s,\"applied_as0\":[\"0x%x\",\"0x%x\",\"0x%x\","
+        "\"0x%x\",\"0x%x\",\"0x%x\"]}",
+        c->submission, c->slot, c->head, c->config, c->result, c->terminal_head,
+        c->bytes_written, header, c->pages->len, c->truncated ? "true" : "false",
+        c->as0[0], c->as0[1], c->as0[2], c->as0[3], c->as0[4], c->as0[5]);
+}
+
+static void gpu_observer_set_page(Object *obj, const char *value, Error **errp)
+{
+    Gen5WGPUIdentity *s = GEN5W_GPU_IDENTITY(obj);
+    unsigned index;
+    char trailing;
+    if (sscanf(value, "%u%c", &index, &trailing) != 1 ||
+        !s->observed || index >= s->observed->pages->len) {
+        error_setg(errp, "GPU capture page offset is out of range");
+        return;
+    }
+    s->observe_page = index;
+}
+
+static char *gpu_observer_pages(Object *obj, Error **errp)
+{
+    Gen5WGPUIdentity *s = GEN5W_GPU_IDENTITY(obj);
+    GPUCapture *c = s->observed;
+    GString *result = g_string_new("[");
+    if (c) {
+        /* Keep every reply below the ordinary QMP frame limit. */
+        unsigned end = MIN(c->pages->len, s->observe_page + 32);
+        for (unsigned i = s->observe_page; i < end; i++) {
+            GPUCapturePage *page = g_ptr_array_index(c->pages, i);
+            g_autofree char *base64 = g_base64_encode(page->bytes, sizeof(page->bytes));
+            g_string_append_printf(result, "%s{\"pa\":\"0x%" PRIx64 "\",\"data\":\"%s\"}",
+                                   i == s->observe_page ? "" : ",", page->address, base64);
+        }
+    }
+    g_string_append_c(result, ']');
+    return g_string_free(result, false);
+}
+
 static void identity_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
@@ -1169,6 +1501,9 @@ static void identity_class_init(ObjectClass *oc, const void *data)
     device_class_set_legacy_reset(dc, identity_reset);
     dc->vmsd = &identity_vmstate;
     device_class_set_props(dc, identity_properties);
+    object_class_property_add_str(oc, "observe-job", NULL, gpu_observer_set);
+    object_class_property_add_str(oc, "observed-job", gpu_observer_receipt, NULL);
+    object_class_property_add_str(oc, "observed-pages", gpu_observer_pages, gpu_observer_set_page);
     dc->desc = "Mali JM with bounded reference rendering and explicit unsupported-job faults";
 }
 

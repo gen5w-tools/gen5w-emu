@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise production GPU DMA, translation, pixels, faults and IRQs via qtest."""
 import argparse
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -251,6 +252,17 @@ def main():
                     assert get(physical(va + 0x4000), 256) == bytes(256)
                     assert get(physical(va + 0x9000), 64) == struct.pack('<Q', 0xc000000000000000) * 8
                     write(base + 0x1004, 1); drain()
+                    # A valid CRC can coexist with a clear. The backend always
+                    # writes color, even when hardware could skip matching tiles.
+                    control, = struct.unpack_from('<I', stock_fb, 48)
+                    struct.pack_into('<I', stock_fb, 48, control | 1 << 30)
+                    put(physical(va + 0x2000), stock_fb)
+                    put(physical(va + 0x4000), b'\xa5' * 256)
+                    stage(0, va + 0x1000); start(0)
+                    assert read(base + 0x1824) == 0
+                    assert get(physical(va + 0x4000), 256) == bytes(256)
+                    assert get(physical(va + 0x9000), 64) == struct.pack('<Q', 0xc000000000000000) * 8
+                    write(base + 0x1004, 1); drain()
                     # Tiled clear: preserve unrelated tiles and tile-row padding.
                     tiled = bytearray(fb[:128] + fb[192:256])
                     struct.pack_into('<I', tiled, 48, 1 << 29)
@@ -446,6 +458,27 @@ def main():
                     assert read(base + 0x1824) == 0
                     blended = get(physical(va + 0x8000), 32 * 272)
                     assert blended == (struct.pack('<I', 0xbf1a1188) * 64 + b'\xa5' * 16) * 32
+                    write(base + 0x1004, 1); drain()
+                    # A VAR preload in message 0 feeds interpolated FP16 into
+                    # r0 even when the renderer has no textures or samplers.
+                    scalar = raster_scene(va)
+                    struct.pack_into('<I', scalar[0x1000], 12, 1 << 16)
+                    struct.pack_into('<I', scalar[0x1000], 60, 0x201)
+                    struct.pack_into('<QQ', scalar[0], 128 + 80, va + 0x5600, va + 0x5700)
+                    scalar[0x2000] = scalar[0x2000][16:]  # Keep the preloaded red channel.
+                    scalar[0x5500] = struct.pack('<6e', 0, 1, 1, 0, 1, 0)
+                    scalar[0x5600] = struct.pack('<QII', va + 0x5501, 2, 12)
+                    scalar[0x5700] = struct.pack('<II', 199 << 22, 0)
+                    for offset, data in scalar.items():
+                        put(physical(va + offset), data)
+                    stage(1, va); start(1)
+                    assert read(base + 0x18a4) == 0
+                    write(base + 0x1004, 2); drain()
+                    stage(0, va + 0x100); start(0)
+                    assert read(base + 0x1824) == 0
+                    row = b''.join(bytes((round((x + .5) * 255 / 64), 0, 0, 255))
+                                   for x in range(64))
+                    assert get(physical(va + 0x8000), 32 * 272) == (row + b'\xa5' * 16) * 32
                     write(base + 0x1004, 1); drain()
                     # Texture preloads interpolate actual vertex UVs and read
                     # sampled RAM through the production QEMU adapter.
@@ -731,6 +764,111 @@ def main():
                     assert read(base + 0x1860) == 0
                     assert get(physical(va + 0x70c0), 4) == struct.pack('<I', 1)
 
+                    # Capture the same boundary and physical preimages exposed
+                    # to the supervisor. The first completion must be ignored.
+                    parent = '/machine/unattached'
+                    device, = (entry['name'] for entry in qmp.command('qom-list', {'path': parent})
+                               if entry['type'] == 'child<gen5w-tcc803x-gpu-identity-status-storage>')
+                    path = f'{parent}/{device}'
+                    def set_observer(prop, value):
+                        qmp.command('qom-set', dict(path=path, property=prop, value=value))
+                    def observed(prop):
+                        return qmp.command('qom-get', dict(path=path, property=prop))
+                    head = va + 0x7300
+                    set_observer('observe-job', 'completion:0:2:16')
+                    for expected in range(2):
+                        write(base + 0x1004, 0x70007)
+                        put(physical(head), good_job)
+                        stage(0, head)
+                        start(0)
+                        assert bool(observed('observed-job')) == bool(expected)
+                    receipt = json.loads(observed('observed-job'))
+                    assert receipt['result'] == 1 and int(receipt['head_va'], 0) == head
+                    assert not receipt['truncated'] and receipt['pages'] >= 5
+                    assert base64.b64decode(receipt['header']) == good_job[:32]
+                    set_observer('observed-pages', '0')
+                    pages = {int(item['pa'], 0): base64.b64decode(item['data'])
+                             for item in json.loads(observed('observed-pages'))}
+                    job_page = physical(head) & ~4095
+                    assert pages[job_page][0x300:0x340] == good_job
+                    assert get(physical(head), 4) == struct.pack('<I', 1)
+                    set_observer('observe-job', 'off')
+                    assert observed('observed-job') == ''
+                    qmp.command('cont')
+                    qmp.command('stop')
+
+                    write(base + 0x1004, 0x70007)
+                    set_observer('observe-job', 'fault:0:1:16')
+                    stage(0, va + 0x20000)
+                    start(0)
+                    fault = json.loads(observed('observed-job'))
+                    assert fault['submission'] > receipt['submission'] and fault['result'] >= 0x40
+                    qmp.command('cont')
+                    qmp.command('stop')
+
+                    # The START observer retains the staged descriptor before
+                    # the executor is allowed to modify it.
+                    write(base + 0x1004, 0x70007)
+                    put(physical(head), good_job)
+                    set_observer('observe-job', 'start:0:1:16')
+                    stage(0, head)
+                    start(0)
+                    started = json.loads(observed('observed-job'))
+                    assert started['submission'] > fault['submission']
+                    assert base64.b64decode(started['header']) == good_job[:32]
+                    assert get(physical(head), 4) == bytes(4)
+                    set_observer('observe-job', 'off')
+                    qmp.command('cont')
+                    qmp.command('stop')
+                    assert get(physical(head), 4) == struct.pack('<I', 1)
+
+                    # A demand-backed stencil target raises an MMU interrupt
+                    # while the fragment remains active, including across pause.
+                    write(base + 0x1004, 0x70007)
+                    write(base + 0x2004, 0xffffffff)
+                    write(base + 0x2008, 1)
+                    for i in range(16):
+                        put(pa + 0x3000 + i * 8, struct.pack('<Q', physical(va + i * 4096) | 0x443))
+                    scene = raster_scene(va, width=32, height=16)
+                    stencil_fb = bytearray(scene[0x6000][:128] + bytes(64) +
+                                           scene[0x6000][128:])
+                    struct.pack_into('<I', stencil_fb, 48, 1 << 29 | 1 << 21 | 1 << 8 | 0x81)
+                    struct.pack_into('<I', stencil_fb, 140, 0x00140400)
+                    struct.pack_into('<QI', stencil_fb, 160, va + 0xb000, 32 * 64)
+                    scene[0x6000] = stencil_fb
+                    struct.pack_into('<Q', scene[0x100], 40, va + 0x6003)
+                    for offset, data in scene.items():
+                        put(physical(va + offset), data)
+                    stencil_page = physical(va + 0xb000)
+                    stencil_pte = pa + 0x3000 + 11 * 8
+                    put(stencil_page, b'\xa5' * 2048)
+                    put(stencil_pte, struct.pack('<Q', 2))
+                    put(physical(va + 0x8000), b'\xa5' * 2304)
+                    stage(1, va); start(1)
+                    assert read(base + 0x18a4) == 0
+                    write(base + 0x1004, 2)
+                    qmp.command('cont')
+                    stage(0, va + 0x100); start(0)
+                    deadline = time.monotonic() + 3
+                    while not read(base + 0x200c) and time.monotonic() < deadline:
+                        time.sleep(.001)
+                    qmp.command('stop')
+                    assert read(base + 0x200c) == 1
+                    assert read(base + 0x241c) == 0x3c3
+                    assert read(base + 0x2420) == 0xb000 and read(base + 0x2424) == 1
+                    assert read(base + 0x1000) == 0
+                    assert get(physical(va + 0x100), 4) == bytes(4)
+                    assert get(physical(va + 0x8000), 2304) == b'\xa5' * 2304
+                    put(stencil_pte, struct.pack('<Q', stencil_page | 0x443))
+                    write(base + 0x2004, 1)
+                    write(base + 0x2418, 4)  # FLUSH_PT resumes the stalled write.
+                    qmp.command('cont')
+                    qmp.command('stop')
+                    assert read(base + 0x2000) == 0
+                    assert read(base + 0x1000) == 1
+                    assert get(physical(va + 0x100), 4) == struct.pack('<I', 1)
+                    assert get(stencil_page, 2048) == bytes.fromhex('a5a5a581') * 512
+
                 qmp.command('quit')
                 process.wait(timeout=10)
             finally:
@@ -747,6 +885,8 @@ def main():
                           'masked completion retained and later delivered', 'JOB GIC INTID160',
                           'DONE acknowledgement promotes NEXT exactly once, while canceled NEXT stays idle',
                           'running GPU worker drains on pause and promotes NEXT on acknowledgment',
+                          'GPU observers select START, completion and fault and retain memory preimages',
+                          'demand-backed stencil write stalls across pause and resumes after MMU flush',
                           'all three slots preserve failure until acknowledgement, then promote queued work',
                           'all three slots fault unsupported compute', 'MMU GIC INTID161',
                           'translation faults use PAGE_FAULT(0); table/data failures use BUS_ERROR(0) with exact VA and FAULTEXTRA',

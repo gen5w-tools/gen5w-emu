@@ -8,6 +8,7 @@
 #include "qemu/seqlock.h"
 #include "qemu/timer.h"
 #include "hw/sysbus.h"
+#include "target/arm/cpu.h"
 #include "hw/qdev-properties.h"
 #include "hw/irq.h"
 #include "migration/vmstate.h"
@@ -27,6 +28,7 @@ struct Gen5WTimer {
     int64_t epoch;
     bool micom, full_clock;
     DeviceState *full_ccu;
+    ARMCPU *poll_cpu;
     bool secure_clock;
     uint32_t secure_rate;
 
@@ -100,6 +102,42 @@ static void publish_counter(Gen5WTimer *s)
     qatomic_set(&s->read_epoch, s->epoch);
     qatomic_set(&s->read_deadline, deadline);
     seqlock_write_end(&s->counter_seq);
+    /* Re-evaluate the polling condition immediately on counter changes. */
+    if (s->poll_cpu && s->poll_cpu->wfxt_timer &&
+        timer_pending(s->poll_cpu->wfxt_timer)) {
+        cpu_interrupt(CPU(s->poll_cpu), CPU_INTERRUPT_EXITTB);
+    }
+}
+
+void gen5w_timer_set_poll_cpu(DeviceState *timer, ARMCPU *cpu)
+{
+    GEN5W_TIMER(timer)->poll_cpu = cpu;
+}
+
+static int64_t timer_poll_deadline(void *opaque, hwaddr addr, uint32_t threshold)
+{
+    Gen5WTimer *s = opaque;
+    if (addr != 20 || !s->poll_cpu || !(s->en & (1U << 24)) || !s->smu_reset) {
+        return 0;
+    }
+
+    uint32_t rate = timer_rate(s);
+    uint64_t target = (uint64_t)threshold * MAX(period(s), 1);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t count = counter(s);
+    if (!rate || target > UINT32_MAX || target <= (uint64_t)count + 1) {
+        return 0;
+    }
+
+    /* The fractional tick is unknown. Wake before the threshold, before
+     * another timer event and before an unsigned counter wrap. */
+    uint64_t delay = (target - count - 1) * NANOSECONDS_PER_SECOND / rate;
+    int64_t deadline = now + MIN(delay, 5 * SCALE_MS);
+    uint64_t next_event = qatomic_read(&s->read_deadline);
+    if (next_event < INT64_MAX) {
+        deadline = MIN(deadline, (int64_t)next_event);
+    }
+    return deadline > now + 100 * SCALE_US ? deadline : 0;
 }
 
 static bool timer_try_read_u32(void *opaque, hwaddr addr, uint32_t *value)
@@ -396,7 +434,15 @@ static MemTxResult reset_write(void *opaque, hwaddr addr, uint64_t value,
     .endianness = DEVICE_LITTLE_ENDIAN, \
     .valid = { .min_access_size = 4, .max_access_size = 4 }, \
     .impl = { .min_access_size = 4, .max_access_size = 4 } }
-static const MemoryRegionOps timer_ops = REG_OPS(timer_read, timer_write, timer_try_read_u32);
+static const MemoryRegionOps timer_ops = {
+    .read_with_attrs = timer_read,
+    .write_with_attrs = timer_write,
+    .try_read_u32 = timer_try_read_u32,
+    .poll_u32_deadline = timer_poll_deadline,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
 static const MemoryRegionOps clock_ops = REG_OPS(clock_read, clock_write, NULL);
 static const MemoryRegionOps reset_ops = REG_OPS(reset_read, reset_write, NULL);
 

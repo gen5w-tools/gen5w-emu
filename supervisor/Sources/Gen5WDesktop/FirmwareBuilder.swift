@@ -1,3 +1,4 @@
+import Gen5WService
 import AppKit
 import Gen5WControl
 import Gen5WCore

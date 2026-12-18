@@ -1,4 +1,7 @@
+import Gen5WRemote
+import Gen5WService
 import AppKit
+import AVFoundation
 import Gen5WCore
 import SwiftUI
 
@@ -9,6 +12,7 @@ private enum VMSettingsSection: String, CaseIterable, Identifiable {
     case usb = "USB"
     case micom = "MICOM"
     case audio = "Audio"
+    case camera = "Rear Camera"
     case gps = "GPS"
     case emulation = "Emulation"
 
@@ -21,6 +25,7 @@ private enum VMSettingsSection: String, CaseIterable, Identifiable {
         case .usb: "externaldrive"
         case .micom: "car"
         case .audio: "speaker.wave.2"
+        case .camera: "video"
         case .gps: "location"
         case .emulation: "ladybug"
         }
@@ -133,6 +138,7 @@ struct ProfileEditor: View {
         case .usb: usbDevices
         case .micom: micom
         case .audio: audio
+        case .camera: camera
         case .gps: gps
         case .emulation: emulation
         }
@@ -149,6 +155,10 @@ struct ProfileEditor: View {
         Section {
             LabeledContent("Platform", value: "Telechips TCC803x · A53 + R5")
             LabeledContent("Guest RAM", value: "4 GiB")
+#if arch(arm64)
+            Toggle("Fast Mode (A53 and Android)", isOn: $profile.fastMode)
+                .disabled(!editable)
+#endif
         } header: {
             Text("Machine")
         } footer: {
@@ -436,6 +446,15 @@ struct ProfileEditor: View {
                 displayName: dev.displayName,
                 detail: "\(dev.vidPid)\(dev.serial.isEmpty ? "" : " · \(dev.serial)") · [\(dev.id)] · \(dev.speed.label) · direct"))
         }
+        // Claimed by a macOS driver (e.g. mass storage): visible so the user
+        // can tell it apart from an absent device, but not attachable until
+        // macOS releases it. Remembering it still works as an identity.
+        for dev in usbPassthrough.claimedOnlyDevices {
+            rows.append(VisibleDevice(
+                vendorID: dev.vendorID, productID: dev.productID, serial: dev.serial,
+                displayName: dev.displayName,
+                detail: "\(dev.vidPid)\(dev.serial.isEmpty ? "" : " · \(dev.serial)") · \(dev.speed.label) · claimed by macOS (\(dev.exclusiveOwner))"))
+        }
         return rows.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
     }
 
@@ -567,6 +586,55 @@ struct ProfileEditor: View {
                 Text("Before saving, eject USB storage and disconnect ADB. Saving waits for an idle Mali GPU and GPSB DMA. Firmware-backed MICOM and vehicle state are outside the save state.")
             }
         }
+    }
+
+    @ViewBuilder private var camera: some View {
+        let settings = Binding(
+            get: { profile.rearCamera ?? RearCameraConfiguration() },
+            set: { profile.rearCamera = $0 }
+        )
+        Section {
+            Picker("Source", selection: settings.source) {
+                Text("Static Image").tag(RearCameraConfiguration.Source.image)
+                Text("Host Camera").tag(RearCameraConfiguration.Source.device)
+                Text("Off").tag(RearCameraConfiguration.Source.off)
+            }
+            switch settings.wrappedValue.source {
+            case .image:
+                path("Image", optionalPath(settings.image), prompt: "Built-in color bars")
+            case .device:
+                let types: [AVCaptureDevice.DeviceType] = if #available(macOS 14.0, *) {
+                    [.builtInWideAngleCamera, .external, .continuityCamera]
+                } else {
+                    [.builtInWideAngleCamera, .externalUnknown]
+                }
+                let devices = AVCaptureDevice.DiscoverySession(
+                    deviceTypes: types, mediaType: .video, position: .unspecified
+                ).devices
+                Picker("Camera", selection: optionalPath(settings.device)) {
+                    Text("Default Camera").tag("")
+                    ForEach(devices, id: \.uniqueID) { device in
+                        Text(device.localizedName).tag(device.uniqueID)
+                    }
+                    if let saved = settings.wrappedValue.device, !saved.isEmpty,
+                       !devices.contains(where: { $0.uniqueID == saved }) {
+                        Text("Unavailable Camera").tag(saved)
+                    }
+                }
+            case .off:
+                EmptyView()
+            }
+        } footer: {
+            switch settings.wrappedValue.source {
+            case .image:
+                Text("Choose a PNG or JPEG, or leave the image path empty for color bars.")
+            case .device:
+                Text("Host capture needs macOS camera access. The VM uses color bars if capture is unavailable.")
+            case .off:
+                EmptyView()
+            }
+        }
+        .disabled(!editable)
     }
 
     private func optionalPath(_ value: Binding<String?>) -> Binding<String> {

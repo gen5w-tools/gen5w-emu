@@ -1,3 +1,4 @@
+import Gen5WService
 import SwiftUI
 
 struct EmulatorSettings: Codable, Equatable, Sendable {

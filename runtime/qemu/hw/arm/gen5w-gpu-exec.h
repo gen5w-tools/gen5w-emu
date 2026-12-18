@@ -28,6 +28,7 @@ typedef struct GPUExec {
     GPUPhysicalCheck check; /* Optional side-effect-free RAM-range validation. */
     void (*framebuffer_write)(void *opaque, bool begin);
     uint32_t (*stop_status)(void *opaque);
+    bool (*retry_translation)(void *opaque);
     void *opaque;
     uint64_t tt;
     uint64_t fault_va;
@@ -170,6 +171,31 @@ static bool gpu_validate_write(GPUExec *e, uint64_t va, size_t size)
     return true;
 }
 
+/* Preflight a demand-backed output before doing any rasterization or stores.
+ * Retry each faulting page once after the driver services its MMU interrupt. */
+static bool gpu_validate_demand_write(GPUExec *e, uint64_t va, size_t size)
+{
+    while (size) {
+        size_t n = 4096 - (va & 4095);
+        if (n > size) { n = size; }
+        if (!gpu_validate_write(e, va, n)) {
+            uint32_t code = e->fault_status & 255;
+            if (!e->retry_translation || e->fault_type != GPU_FAULT_PAGE ||
+                code < 0xc0 || code > 0xc3 || !e->retry_translation(e->opaque)) {
+                return false;
+            }
+            memset(e->tlb, 0, sizeof(e->tlb));
+            if (!gpu_validate_write(e, va, n)) { return false; }
+            e->fault_status = 0;
+            e->fault_va = 0;
+            e->fault_type = GPU_FAULT_NONE;
+        }
+        va += n;
+        size -= n;
+    }
+    return true;
+}
+
 /* v7 fragment job tile maps use framebuffer tile coordinates, with one
  * little-endian bit per tile and a byte stride between rows. */
 typedef struct GPUTileMap {
@@ -251,7 +277,7 @@ static bool gpu_clear_rows(GPUExec *e, const GPUTileMap *map, uint64_t base,
 }
 
 /* Clear-only, single-sample, linear or tile-aligned U-interleaved RGBA8.
- * Reject shader/tiler, depth, stencil, CRC reads, preload, MSAA, compressed
+ * Reject shader/tiler, depth, stencil, preload, MSAA, compressed
  * and conversion work before writes. */
 static uint32_t gpu_clear_fragment(GPUExec *e, const uint8_t *job)
 {
@@ -276,11 +302,14 @@ static uint32_t gpu_clear_fragment(GPUExec *e, const uint8_t *job)
     if (width > 4096 || height > 4096 || gpu_u32(fb) ||
         gpu_u64(fb + 56) ||
         (flags & 0x007fe007) ||
-        (control & ~((3u << 16) | (1u << 21) | (1u << 28) | (1u << 29) | (1u << 31)))) { return 0x40; }
+        (control & ~((3u << 16) | (1u << 21) | (1u << 28) | (1u << 29) | (3u << 30)))) { return 0x40; }
     if (!!(tagged & 2) != !!(control & (1u << 21))) { return 0x40; }
+    if ((control & (3u << 30)) && !(tagged & 2)) { return 0x40; }
+    /* CRC reads can only elide pixel writes. Always write the clear color
+     * and update the signature only when its write enable is set. */
     if (control & (1u << 31)) {
-        if (!(tagged & 2) || !gpu_memory(e, base + 128, ext, sizeof(ext), false)) {
-            return e->fault_status ? 0x42 : 0x40;
+        if (!gpu_memory(e, base + 128, ext, sizeof(ext), false)) {
+            return 0x42;
         }
         crc_base = gpu_u64(ext); crc_stride = gpu_u32(ext + 8);
         crc_color = gpu_u64(ext + 48);

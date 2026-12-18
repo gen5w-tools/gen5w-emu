@@ -21,22 +21,58 @@ struct Gen5WMailbox {
 };
 static unsigned visible_commands(MailboxEnd *e)
 {
-    return e->control & (1u << 5) ? e->command_count : 0;
+    return qatomic_read(&e->control) & (1u << 5) ?
+           qatomic_read(&e->command_count) : 0;
 }
 static void mailbox_update(Gen5WMailbox *s)
 {
     const unsigned thresholds[] = {1, 2, 4, 8};
     for (unsigned i = 0; i < 2; i++) {
         MailboxEnd *e = &s->end[i], *peer = &s->end[i ^ 1];
-        qemu_set_irq(s->irq[i * 2], (e->control & (1u << 4)) &&
-                     visible_commands(peer) >= thresholds[e->control & 3]);
-        qemu_set_irq(s->irq[i * 2 + 1], (e->control & (1u << 20)) && e->tx_done);
+        uint32_t control = qatomic_read(&e->control);
+        qemu_set_irq(s->irq[i * 2], (control & (1u << 4)) &&
+                     visible_commands(peer) >= thresholds[control & 3]);
+        qemu_set_irq(s->irq[i * 2 + 1], (control & (1u << 20)) && e->tx_done);
     }
 }
 static uint32_t data_status(unsigned count)
 {
     return count | (!count ? 1u << 31 : 0) | (count == 128 ? 1u << 30 : 0);
 }
+
+/* CM4 firmware polls these status words continuously while Android runs.
+ * Only immutable snapshots are lock-free; consuming queue entries stays in
+ * mailbox_read under the BQL. All fields observed here use atomic accesses. */
+static bool mailbox_try_read_u32(void *opaque, hwaddr off, uint32_t *value)
+{
+    MailboxEnd *e = opaque, *peer = &e->owner->end[e->index ^ 1];
+
+    switch (off) {
+    case 0x40:
+        *value = qatomic_read(&e->control);
+        return true;
+    case 0x44: {
+        unsigned tx = qatomic_read(&e->command_count);
+        unsigned rx = visible_commands(peer);
+        *value = (rx << 20) | (rx == 8 ? 1u << 17 : 0) | (!rx ? 1u << 16 : 0) |
+                 (tx << 4) | (tx == 8 ? 2 : 0) | (!tx ? 1 : 0);
+        return true;
+    }
+    case 0x50:
+        *value = data_status(qatomic_read(&e->data_count));
+        return true;
+    case 0x54:
+        *value = data_status(qatomic_read(&peer->data_count));
+        return true;
+    case 0x7c:
+        *value = (qatomic_read(&e->terminal) & 1) |
+                 ((qatomic_read(&peer->terminal) & 1) << 16);
+        return true;
+    default:
+        return false;
+    }
+}
+
 static MemTxResult mailbox_read(void *opaque, hwaddr off, uint64_t *value,
                                 unsigned size, MemTxAttrs attrs)
 {
@@ -45,36 +81,46 @@ static MemTxResult mailbox_read(void *opaque, hwaddr off, uint64_t *value,
         if (!visible_commands(peer)) { return MEMTX_ERROR; }
         *value = peer->command[peer->command_head];
         peer->command_head = (peer->command_head + 1) % 8;
-        if (!--peer->command_count) { peer->tx_done = true; }
+        qatomic_set(&peer->command_count, qatomic_read(&peer->command_count) - 1);
+        if (!qatomic_read(&peer->command_count)) { peer->tx_done = true; }
         mailbox_update(e->owner);
         return MEMTX_OK;
     }
     switch (off) {
-    case 0x40: *value = e->control; return MEMTX_OK;
+    case 0x40: *value = qatomic_read(&e->control); return MEMTX_OK;
     case 0x44: {
-        unsigned tx = e->command_count, rx = visible_commands(peer);
+        unsigned tx = qatomic_read(&e->command_count), rx = visible_commands(peer);
         *value = (rx << 20) | (rx == 8 ? 1u << 17 : 0) | (!rx ? 1u << 16 : 0) |
                  (tx << 4) | (tx == 8 ? 2 : 0) | (!tx ? 1 : 0);
         return MEMTX_OK;
     }
-    case 0x50: *value = data_status(e->data_count); return MEMTX_OK;
-    case 0x54: *value = data_status(peer->data_count); return MEMTX_OK;
+    case 0x50: *value = data_status(qatomic_read(&e->data_count)); return MEMTX_OK;
+    case 0x54: *value = data_status(qatomic_read(&peer->data_count)); return MEMTX_OK;
     case 0x70:
-        if (!peer->data_count) { return MEMTX_ERROR; }
+        if (!qatomic_read(&peer->data_count)) { return MEMTX_ERROR; }
         *value = peer->data[peer->data_head];
         peer->data_head = (peer->data_head + 1) % 128;
-        peer->data_count--;
+        qatomic_set(&peer->data_count, qatomic_read(&peer->data_count) - 1);
         return MEMTX_OK;
-    case 0x7c: *value = (e->terminal & 1) | ((peer->terminal & 1) << 16); return MEMTX_OK;
+    case 0x7c:
+        *value = (qatomic_read(&e->terminal) & 1) |
+                 ((qatomic_read(&peer->terminal) & 1) << 16);
+        return MEMTX_OK;
     default: return MEMTX_DECODE_ERROR;
     }
 }
 static void mailbox_control(MailboxEnd *e, uint32_t value)
 {
-    if (value & (1u << 6)) { e->command_head = e->command_count = 0; }
-    if (value & (1u << 7)) { e->data_head = e->data_count = 0; }
+    if (value & (1u << 6)) {
+        e->command_head = 0;
+        qatomic_set(&e->command_count, 0);
+    }
+    if (value & (1u << 7)) {
+        e->data_head = 0;
+        qatomic_set(&e->data_count, 0);
+    }
     if (value & (1u << 21)) { e->tx_done = false; }
-    e->control = value & ~((1u << 6) | (1u << 7) | (1u << 21));
+    qatomic_set(&e->control, value & ~((1u << 6) | (1u << 7) | (1u << 21)));
     mailbox_update(e->owner);
 }
 static MemTxResult mailbox_write(void *opaque, hwaddr off, uint64_t value,
@@ -82,26 +128,34 @@ static MemTxResult mailbox_write(void *opaque, hwaddr off, uint64_t value,
 {
     MailboxEnd *e = opaque;
     if (off <= 0x1c) {
-        if (e->command_count == 8) { return MEMTX_ERROR; }
-        e->command[(e->command_head + e->command_count++) % 8] = value;
+        unsigned count = qatomic_read(&e->command_count);
+        if (count == 8) { return MEMTX_ERROR; }
+        e->command[(e->command_head + count) % 8] = value;
+        smp_wmb();
+        qatomic_set(&e->command_count, count + 1);
         e->tx_done = false;
         mailbox_update(e->owner);
         return MEMTX_OK;
     }
     switch (off) {
     case 0x40: mailbox_control(e, value); return MEMTX_OK;
-    case 0x60:
-        if (e->data_count == 128) { return MEMTX_ERROR; }
-        e->data[(e->data_head + e->data_count++) % 128] = value;
+    case 0x60: {
+        unsigned count = qatomic_read(&e->data_count);
+        if (count == 128) { return MEMTX_ERROR; }
+        e->data[(e->data_head + count) % 128] = value;
+        smp_wmb();
+        qatomic_set(&e->data_count, count + 1);
         return MEMTX_OK;
-    case 0x74: mailbox_control(e, e->control | value); return MEMTX_OK;
-    case 0x78: mailbox_control(e, e->control & ~value); return MEMTX_OK;
-    case 0x7c: e->terminal = value & 1; return MEMTX_OK;
+    }
+    case 0x74: mailbox_control(e, qatomic_read(&e->control) | value); return MEMTX_OK;
+    case 0x78: mailbox_control(e, qatomic_read(&e->control) & ~value); return MEMTX_OK;
+    case 0x7c: qatomic_set(&e->terminal, value & 1); return MEMTX_OK;
     default: return MEMTX_DECODE_ERROR;
     }
 }
 static const MemoryRegionOps mailbox_ops = {
     .read_with_attrs = mailbox_read, .write_with_attrs = mailbox_write,
+    .try_read_u32 = mailbox_try_read_u32,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid = { .min_access_size = 4, .max_access_size = 4, .unaligned = false },
     .impl = { .min_access_size = 4, .max_access_size = 4 },

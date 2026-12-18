@@ -49,7 +49,7 @@ path_map_home="$HOME"
 RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$path_map_home=~ --remap-path-prefix=$repo_root=/gen5w-emu"
 export RUSTFLAGS
 cargo build --locked --release --manifest-path "$micom/Cargo.toml" --target-dir "$micom_target"
-swift build --package-path "$package" -c release --product Gen5WDesktop \
+swift build --package-path "$package" -c release \
     -debug-info-format none \
     -Xswiftc -file-prefix-map -Xswiftc "$path_map_home=~" \
     -Xswiftc -file-prefix-map -Xswiftc "$repo_root=/gen5w-emu" \
@@ -87,6 +87,8 @@ mkdir -p "$bundle/Contents/Resources/MicomNotices"
 cp "$micom"/LICENSE-Icicle-* "$micom/spec/LICENSE-Ghidra" "$bundle/Contents/Resources/MicomNotices/"
 cp "$package/macOS/Info.plist" "$bundle/Contents/Info.plist"
 cp "$bin/Gen5WDesktop" "$bundle/Contents/MacOS/Gen5WDesktop"
+cp "$bin/gen5w" "$bundle/Contents/Helpers/gen5w"
+cp "$bin/gen5w-usbhelper" "$bundle/Contents/Helpers/gen5w-usbhelper"
 mkdir -p "$bundle/Contents/Resources/SwiftNotices"
 for dependency in swift-crypto swift-asn1; do
     cp "$package/.build/checkouts/$dependency/LICENSE.txt" "$bundle/Contents/Resources/SwiftNotices/$dependency.txt"
@@ -192,7 +194,11 @@ PLIST
         case "$file" in */_CodeSignature/*) continue ;; esac
         file "$file" 2>/dev/null | grep -q 'Mach-O' || continue
         chmod u+w "$file" 2>/dev/null || true
-        codesign --force --sign "$sign_identity" "${timestamp_args[@]}" "$file" >/dev/null 2>&1 \
+        nested_args=(--force --sign "$sign_identity" "${timestamp_args[@]}")
+        if [[ "$file" == "$bundle/Contents/Helpers/qemu-system-aarch64" ]]; then
+            nested_args+=(--preserve-metadata=entitlements)
+        fi
+        codesign "${nested_args[@]}" "$file" >/dev/null 2>&1 \
             || { echo "Failed to sign nested code: $file" >&2; exit 1; }
     done
 fi

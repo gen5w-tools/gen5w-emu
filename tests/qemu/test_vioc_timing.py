@@ -29,11 +29,12 @@ def timing_ns(profile, divider, lines=None):
 
 class Instance:
     def __init__(self, qemu, output, root, spin, label, incoming=False,
-                 diagnostic_psci=False):
+                 diagnostic_psci=False, machine_options=()):
         self.label = label
         machine = 'gen5w-tcc803x-v1'
         if diagnostic_psci:
             machine += ',diagnostic-psci=on'
+        machine = ','.join((machine, *machine_options))
         command = [str(qemu), '-M', machine,
                    '-accel', 'tcg,thread=single', '-m', '4G', '-nodefaults',
                    '-display', 'none', '-serial', 'none', '-monitor', 'none', '-S',

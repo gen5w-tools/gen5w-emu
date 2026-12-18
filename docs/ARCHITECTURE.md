@@ -197,7 +197,6 @@ in respective frontends.
 | `supervisor/linux/` | Linux build, installation and integration test scripts |
 | `tests/` | Host-side Python unit tests |
 | `docs/platform/` | Durable human-readable hardware/model notes |
-| `docs/REFERENCE/` | Hardware reference material |
 
 Generated experiment logs, JSON receipts, and iteration-by-iteration bring-up
 reports are not maintained as user documentation. Use Git history for those
@@ -215,7 +214,7 @@ swift test --package-path supervisor
 
 QEMU device tests live in `tests/qemu/test_*.py` and require a built
 runtime plus their documented fixtures. On native Linux,
-`supervisor/linux/test.sh` runs Go, Rust, Python and image/VM smoke suites;
+`supervisor/linux/test.sh` runs Swift, Rust, Python and image/VM smoke suites;
 `supervisor/linux/smoke.sh` runs only last suite. On macOS,
 `supervisor/linux/docker.sh` performs equivalent Linux build and tests and
 exports native Linux artifacts. Stock Android and MICOM integration tests are

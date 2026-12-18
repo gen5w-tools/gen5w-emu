@@ -250,6 +250,14 @@ def main():
                     assert read(0x144000d8) == 0x80000040
                     until(lambda: read(0x144000d8) == 0)
                     assert read(0x144000dc) == 0 and read(0x144000e0) == 0
+                    # The stock Android monitor enables the counter without
+                    # selecting a reset destination. Preserve the upper PMU
+                    # scratch bits while starting a fresh LK boot session.
+                    write(0x14400174, 0x101)
+                    write(0x144000e0, 239999)
+                    write(0x144000d8, 0x80000000)
+                    until(lambda: read(0x144000d8) == 0)
+                    assert read(0x14400174) == 0x100
                     write(0x144000e0, 239999)
                     write(0x144000d8, 0x80000040)
                     write(0x144000d8, 0)

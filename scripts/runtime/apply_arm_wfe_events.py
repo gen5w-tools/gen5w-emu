@@ -1,4 +1,4 @@
-"""Opt-in architectural WFE event latch and standby observation for Gen5W."""
+"""Opt-in ARM standby behavior for Gen5W."""
 from pathlib import Path
 
 
@@ -140,6 +140,45 @@ def apply_wakeup_gating(root):
             qatomic_set(&cpu->gen5w_event, false);
             qatomic_store_release(&cpu->gen5w_wfe, false);
         }'''),
+        ('target/arm/cpu.c', '''    return (cpu->power_state != PSCI_OFF)
+        && cs->interrupt_request &
+        (CPU_INTERRUPT_FIQ | CPU_INTERRUPT_HARD
+         | CPU_INTERRUPT_NMI | CPU_INTERRUPT_VINMI | CPU_INTERRUPT_VFNMI
+         | CPU_INTERRUPT_VFIQ | CPU_INTERRUPT_VIRQ | CPU_INTERRUPT_VSERR
+         | CPU_INTERRUPT_EXITTB);''', '''    unsigned irq_mask = CPU_INTERRUPT_FIQ | CPU_INTERRUPT_HARD
+        | CPU_INTERRUPT_NMI | CPU_INTERRUPT_VINMI | CPU_INTERRUPT_VFNMI
+        | CPU_INTERRUPT_VFIQ | CPU_INTERRUPT_VIRQ | CPU_INTERRUPT_VSERR
+        | CPU_INTERRUPT_EXITTB;
+    /* Gen5W BL31 parks in EL3 with IRQ and FIQ masked and relies on
+     * the cluster SMU publishing WFI standby to the R5 reset handler.
+     * Pending physical interrupts must not prevent that standby. */
+    if (cpu->gen5w_wfe_enabled && cs->halted &&
+        !qatomic_read(&cpu->gen5w_wfe) && arm_current_el(&cpu->env) == 3) {
+        if (cpu->env.daif & PSTATE_I) {
+            irq_mask &= ~CPU_INTERRUPT_HARD;
+        }
+        if (cpu->env.daif & PSTATE_F) {
+            irq_mask &= ~CPU_INTERRUPT_FIQ;
+        }
+    }
+    return cpu->power_state != PSCI_OFF && (cs->interrupt_request & irq_mask);'''),
+        ('target/arm/tcg/op_helper.c', '''    if (cpu_has_work(cs)) {
+        /* Don't bother to go into our "low power state" if
+         * we would just wake up immediately.
+         */
+        return;
+    }
+
+    if (target_el) {''', '''    /* Publish EL3 standby before checking the wake predicate. */
+    if (env_archcpu(env)->gen5w_wfe_enabled && arm_current_el(env) == 3) {
+        cs->halted = 1;
+    }
+    if (cpu_has_work(cs)) {
+        cs->halted = 0;
+        return;
+    }
+
+    if (target_el) {'''),
     )
     for name, before, after in edits:
         path = root / name

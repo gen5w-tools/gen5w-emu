@@ -40,8 +40,8 @@ def functional_tests(qemu, output, root, spin):
     source = Instance(qemu, output, root, spin, 'functional',
                       diagnostic_psci=True)
     try:
-        # Enable and already-disabled writes are silent. A real disable at VSR
-        # completes only at the following VSF, without an RDMA CFG/GIC source.
+        # Enable and already-disabled writes without UPD are silent. A disable
+        # at VSR completes at the following VSF without an RDMA CFG/GIC source.
         program(source, 0, EDGES, 0)
         source.write(0x400, 12)
         source.write(0x400, IEN | 12)
@@ -303,7 +303,7 @@ def main():
                       for name, states in migration_states.items()},
         'legacy_migration': legacy_result,
         'passed': [
-            'no SDEOF on enable, enabled rewrite or already-disabled RDMACTRL writes',
+            'no SDEOF on enable or RDMACTRL rewrites without UPD',
             'real scanout IEN disable completes at next VSF, never at VSR',
             'SDEOF is read-only, retained, non-W1C and absent from CFG/GIC sources',
             'exactly-once request with re-enable cancellation and ordinary EOF retention',

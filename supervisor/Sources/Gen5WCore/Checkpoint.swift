@@ -1,13 +1,13 @@
 import Crypto
 import Foundation
 
-public enum SaveStateCompatibility: String, Sendable {
+public enum SaveStateCompatibility: String, Codable, Sendable {
     case compatible
     case incompatible
     case unverified
 }
 
-public struct SaveStateAssessment: Sendable {
+public struct SaveStateAssessment: Codable, Sendable {
     public var compatibility: SaveStateCompatibility
     public var issues: [String] = []
     public var warnings: [String] = []

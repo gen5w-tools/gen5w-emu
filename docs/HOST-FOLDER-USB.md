@@ -12,7 +12,7 @@ clients, and other tools that can modify the directory. Avoid attaching
 overlapping directories to different VMs. QEMU locks selected directory
 against a second cooperating attachment. At each publication it checks
 the root and entries for changes in identity, size, modification time, mode,
-or ownership. A detected conflict fails entire checkpoint. Gost's
+or ownership. A detected conflict fails entire checkpoint. Host's
 current files stay in place and pending guest writes remain in the running
 VM. There is no automatic merge or retry against a new host version. A
 process that ignores exclusive access can race these checks.

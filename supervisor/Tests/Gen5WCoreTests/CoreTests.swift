@@ -374,7 +374,11 @@ import Testing
         let output = root.appendingPathComponent("image")
         let space = try FirmwareBuild.checkDestination(package: root, output: output, diskSize: .gb64,
                                                        opteeEnabled: enabled, skipNavigationMaps: true)
-        #expect(space.required > 10 * 1024 * 1024 * 1024)
+        // Synthetic navigation is bytes; the fixed term dominates. Pin it near
+        // the honest ~6 GiB so a full logical navi partition can never sneak
+        // back into the requirement.
+        #expect(space.required > 6 * 1024 * 1024 * 1024)
+        #expect(space.required < 7 * 1024 * 1024 * 1024)
         #expect(throws: Failure.self) {
             try FirmwareBuild.checkDestination(package: root, output: output, diskSize: .gb64,
                                                opteeEnabled: enabled, skipNavigationMaps: false)
@@ -387,4 +391,68 @@ import Testing
             #expect(!fm.fileExists(atPath: output.path))
         }
     }
+}
+
+@Test func destinationSpaceCoversBothBranchesWithoutRealGigabytes() throws {
+    // The sufficiency boundary is pure logic: pin it without touching disk.
+    let required = 7_000_000_000
+    #expect(FirmwareBuild.DestinationSpace(available: required, required: required).isSufficient)
+    #expect(!FirmwareBuild.DestinationSpace(available: required - 1, required: required).isSufficient)
+}
+
+@Test func imageBuildRefusesWhenShortWithoutWritingAnything() throws {
+    // Negative invariant for the space guard: with zero bytes available the
+    // build must refuse cleanly before creating anything, all without
+    // cluttering a real volume to prove it.
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("gen5w-space-\(UUID().uuidString)", isDirectory: true)
+    let staging = root.appendingPathComponent("staging", isDirectory: true)
+    let encrypted = staging.appendingPathComponent("enc_system", isDirectory: true)
+    try fm.createDirectory(at: encrypted, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+
+    let tar = try HostTools.executable("tar")
+    let system = root.appendingPathComponent("new_system_package_ECOHMC.IND.test.tar")
+    let extra = root.appendingPathComponent("new_extra_package_ECOHMC.IND.test.tar")
+    let software = root.appendingPathComponent("sw_backup.tar")
+    try Data([0]).write(to: extra)
+    try Data([0]).write(to: software)
+    let key = Data(0..<16)
+    let iv = Data(key.reversed())
+    let input = Data("\(key.hex):\(iv.hex)".utf8)
+
+    var bootloader = Data("ANDROID@TCSBLBS_".utf8) + Data(count: 496)
+    for index in 0..<9 {
+        bootloader.put(UInt64(bootloader.count), at: 0x20 + 16 * index)
+        bootloader.put(UInt64(512), at: 0x28 + 16 * index)
+        var segment = Data(count: 512)
+        if index == 4 {
+            segment.replaceSubrange(0x1f0..<0x200, with: try TCSB.sealOPTEEDescriptor(segment))
+        }
+        bootloader.append(segment)
+    }
+    let cipher = try TCSB.aesCrypt(bootloader + Data(repeating: 16, count: 16), key: key, iv: iv)
+    try cipher.write(to: encrypted.appendingPathComponent("enc_lk.rom"))
+    let digest = try FirmwareBuild.decrypt(count: cipher.count, key: key, iv: iv, read: { _ in cipher }, write: { _ in })
+    try Data(": lk.rom:\(digest)\n".utf8).write(to: staging.appendingPathComponent("update.info"))
+    _ = try MachineImage.run(tar, ["-cf", system.path, "-C", staging.path, "update.info", "enc_system"])
+
+    let output = root.appendingPathComponent("image")
+    let starved = try FirmwareBuild.checkDestination(package: root, output: output, diskSize: .gb64,
+                                                     opteeEnabled: false, skipNavigationMaps: true, available: 0)
+    #expect(!starved.isSufficient)
+    let ample = try FirmwareBuild.checkDestination(package: root, output: output, diskSize: .gb64,
+                                                   opteeEnabled: false, skipNavigationMaps: true,
+                                                   available: Int.max)
+    #expect(ample.isSufficient)
+    #expect(ample.required == starved.required)
+
+    do {
+        try FirmwareBuild.run(package: root, output: output, credentials: input, diskSize: .gb64,
+                              qemu: tar, ext4: Ext4Formatter(tar), skipNavigationMaps: true, availableSpace: 0)
+        Issue.record("expected the space guard to refuse the build")
+    } catch let failure as Failure {
+        #expect(failure.description.contains("GiB free"))
+    }
+    #expect(!fm.fileExists(atPath: output.path))
 }

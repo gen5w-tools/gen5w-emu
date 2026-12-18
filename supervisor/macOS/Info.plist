@@ -17,12 +17,16 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>Gen5W Emulator sends video from the selected camera to the Android guest as its rear camera input.</string>
+    <key>NSCameraUseContinuityCameraDeviceType</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>Gen5W Emulator sends audio from the selected microphone to the Android guest while it records.</string>

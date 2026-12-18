@@ -14,7 +14,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(R5Watchdog, R5_WATCHDOG)
 struct R5Watchdog {
     SysBusDevice parent_obj;
     MemoryRegion regs;
-    qemu_irq irq;
+    qemu_irq irq, cold_reset;
     QEMUTimer *irq_timer, *reset_timer;
     uint32_t enabled, irq_count, reset_count, mode;
     bool unlocked, pending;
@@ -35,6 +35,7 @@ static void watchdog_expire(void *opaque)
     R5Watchdog *s = opaque;
     qemu_log_mask(CPU_LOG_RESET, "gen5w R5 watchdog reset: irq_count=%u reset_count=%u mode=%u\n",
                   s->irq_count, s->reset_count, s->mode);
+    qemu_irq_pulse(s->cold_reset);
     qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
 }
 static void watchdog_arm(R5Watchdog *s)
@@ -133,6 +134,7 @@ static void watchdog_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->irq_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, watchdog_irq, s);
     s->reset_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, watchdog_expire, s);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->cold_reset, "cold-reset", 1);
 }
 static void watchdog_finalize(Object *obj)
 {

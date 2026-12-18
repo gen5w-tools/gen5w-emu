@@ -78,8 +78,8 @@ def functional_tests(qemu, output, root, spin):
         assert value & 0x0c == 0x0c
         assert source.read(stat(0)) == 0x06
 
-        # A disabled channel emits UPDD without EOFR/EOFF. Exercise local and
-        # global pending-unmask delivery through every CFG group/selector/GIC.
+        # A disabled update emits UPDD and SDEOF without EOFR/EOFF. Test
+        # pending-unmask delivery through every CFG group and selector.
         source.qmp.command('system_reset')
         program(source, 0, EDGES, 0)
         source.write(ctrl(0), UPD | 12)
@@ -89,7 +89,7 @@ def functional_tests(qemu, output, root, spin):
         gic_write(source, GICD_ISENABLER0, VIOC_IRQ_BITS)
         value, _ = source.wait_status(0, 4)
         assert value & 0x0c == 0x0c
-        assert source.read(stat(0)) == UPDD
+        assert source.read(stat(0)) == (UPDD | SDEOF)
         assert not (source.read(0xa000) & (1 << 4))
         source.write(ctrl(0) + 0x2c, RDMA_IRQ_BITS & ~UPDD)
         assert source.read(0xa000) & (1 << 4)
@@ -106,12 +106,28 @@ def functional_tests(qemu, output, root, spin):
                 source.write(cfg + 0x10, 1 << 4)
                 gic_write(source, GICD_ICPENDR0, VIOC_IRQ_BITS)
                 assert not (gic_read(source, GICD_ISPENDR0) & VIOC_IRQ_BITS)
-                assert source.read(stat(0)) == UPDD
+                assert source.read(stat(0)) == (UPDD | SDEOF)
         source.write(stat(0), UPDD)
         gic_write(source, GICD_ICPENDR0, VIOC_IRQ_BITS)
-        assert source.read(stat(0)) == 0
+        assert source.read(stat(0)) == SDEOF
         assert not (source.read(0xa000) & (1 << 4))
         assert not (gic_read(source, GICD_ISPENDR0) & VIOC_IRQ_BITS)
+
+        # Stock CM4 leaves IEN clear and writes UPD on RDMA1 after reset.
+        # A repeat must keep the completed device EOF visible while pending.
+        source.qmp.command('system_reset')
+        program(source, 0, EDGES, 0)
+        source.write(0, 0x101)
+        for expected in (0, SDEOF):
+            source.wait_status(0, 2)
+            clear_status(source, 0)
+            source.write(ctrl(1), UPD | 12)
+            assert source.read(stat(1)) == expected
+            source.wait_status(0, 4)
+            assert source.read(ctrl(1)) == 12
+            assert source.read(stat(1)) == (UPDD | SDEOF)
+            source.write(stat(1), UPDD)
+            clear_status(source, 0)
 
         # The driver's disable sequence receives UPDD together with SDEOF,
         # never ordinary EOF. Re-enabling with UPD retained requests a new update.
@@ -315,7 +331,8 @@ def main():
             'repeated UPD writes coalesce and complete once at VSF',
             'UPD clear cancels an unpublished request without suppressing enabled EOF',
             'UPDD W1C and local/global pending-unmask across all CFG groups/selectors/GIC',
-            'enabled UPDD coexists with EOFR/EOFF; disable UPDD coexists with SDEOF',
+            'enabled UPDD coexists with EOFR/EOFF; disabled UPD completes with SDEOF',
+            'stock CM4 RDMA1 disable and repeat complete with IEN clear',
             'independent channels/displays, disabled-display and offline silence',
             'soft/system reset clear pending UPD and latched UPDD',
             'same-v15 migration preserves pending UPD and latched UPDD without duplication',

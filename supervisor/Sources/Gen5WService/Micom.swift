@@ -26,8 +26,9 @@ struct MicomFirmware {
         let fm = FileManager.default
         let candidates = [
             runtime.appendingPathComponent("gen5w-micom"),
+            Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("gen5w-micom"),
             Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/gen5w-micom"),
-        ]
+        ].compactMap { $0 }
         guard let executable = candidates.first(where: { fm.isExecutableFile(atPath: $0.path) }) else {
             throw Failure("The bundled gen5w-micom companion is missing. Rebuild the app with supervisor/macOS/build-app.sh.")
         }

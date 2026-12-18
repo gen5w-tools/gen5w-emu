@@ -551,7 +551,11 @@ find "$staged_app" -type f -print0 | while IFS= read -r -d '' file; do
         */_CodeSignature/*) continue ;;
     esac
     file "$file" 2>/dev/null | grep -q 'Mach-O' || continue
-    codesign --force --sign "$identity" "${timestamp_args[@]}" "$file" >/dev/null 2>&1 \
+    nested_args=(--force --sign "$identity" "${timestamp_args[@]}")
+    if [[ "$file" == "$staged_app/Contents/Helpers/qemu-system-aarch64" ]]; then
+        nested_args+=(--preserve-metadata=entitlements)
+    fi
+    codesign "${nested_args[@]}" "$file" >/dev/null 2>&1 \
         || { echo "error: failed to sign nested code: $file" >&2; exit 1; }
 done
 

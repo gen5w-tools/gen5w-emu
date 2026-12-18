@@ -15,30 +15,44 @@
 #define PMU_MICOM_USER_CORE_RESET_MASK (0xfU << 12)
 #define PMU_MICOM_USER_CORE_RESET_SIGNATURE (0x5U << 12)
 #define PMU_MICOM_USER_TZC_WRITE_PROTECT_MASK (0x7U << 28)
+#define PMU_WDT_ENABLE (1U << 31)
+#define PMU_WDT_SYSTEM_RESET (1U << 6)
 OBJECT_DECLARE_SIMPLE_TYPE(R5PMU, R5_PMU)
 struct R5PMU {
     SysBusDevice parent_obj;
     MemoryRegion regs, smu54_reg, cpu_reset_reg;
     uint32_t cpu_reset;
-    qemu_irq ap_release, secondary_release[3];
+    qemu_irq ap_release, secondary_release[3], cold_reset;
     QEMUTimer *wdt_timer;
     uint32_t smu54, wdt_control, wdt_irq_count, wdt_reset_count, ap_power_control;
     uint32_t top, reset, user, usstatus, secure_config, gpio_owner[7];
     int64_t sil_epoch;
 };
+static bool pmu_watchdog_resets_board(R5PMU *s)
+{
+    /* Stock Android enables the counter through the monitor with no reset
+     * destination bits. On this virtual board an unrouted expiry uses the
+     * same full reset as an explicit PMU reset. Other destinations remain
+     * outside this model. */
+    return (s->wdt_control & PMU_WDT_ENABLE) &&
+           (s->wdt_control == PMU_WDT_ENABLE ||
+            (s->wdt_control & PMU_WDT_SYSTEM_RESET));
+}
+
 /* The vendor watchdog driver uses a fixed 24 MHz PMU clock. */
 static void pmu_watchdog_expire(void *opaque)
 {
     R5PMU *s = opaque;
-    if ((s->wdt_control & 0x80000040U) == 0x80000040U) {
+    if (pmu_watchdog_resets_board(s)) {
         qemu_log_mask(CPU_LOG_RESET, "gen5w PMU watchdog expired\n");
+        qemu_irq_pulse(s->cold_reset);
         qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
     }
 }
 static void pmu_watchdog_reload(R5PMU *s)
 {
     timer_del(s->wdt_timer);
-    if ((s->wdt_control & 0x80000040U) == 0x80000040U) {
+    if (pmu_watchdog_resets_board(s)) {
         timer_mod(s->wdt_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   muldiv64((uint64_t)s->wdt_reset_count + 1,
                            NANOSECONDS_PER_SECOND, 24000000));
@@ -118,11 +132,13 @@ static MemTxResult pmu_write(void *opaque, hwaddr off, uint64_t value,
     case 0x144:
         if (value != 1) { return MEMTX_ERROR; }
         qemu_log_mask(CPU_LOG_RESET, "gen5w PMU guest cold reset +0x%" HWADDR_PRIx "\n", off);
+        qemu_irq_pulse(s->cold_reset);
         qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
         return MEMTX_OK;
     case 0x17c:
         if (value & 1) {
             qemu_log_mask(CPU_LOG_RESET, "gen5w PMU guest cold reset +0x%" HWADDR_PRIx "\n", off);
+            qemu_irq_pulse(s->cold_reset);
             qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
         }
         return MEMTX_OK;
@@ -223,6 +239,7 @@ static void pmu_init(Object *obj)
     R5PMU *s = R5_PMU(obj);
     s->wdt_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, pmu_watchdog_expire, s);
     qdev_init_gpio_out_named(DEVICE(obj), &s->ap_release, "ap-release", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->cold_reset, "cold-reset", 1);
     qdev_init_gpio_out_named(DEVICE(obj), s->secondary_release, "secondary-release", 3);
     memory_region_init_io(&s->regs, obj, &pmu_ops, s, TYPE_R5_PMU, 0x200);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->regs);

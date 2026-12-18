@@ -21,7 +21,8 @@ extension Store {
         return try SaveStateMetadata(created: Int64(Date().timeIntervalSince1970),
                                      runtimeSHA256: Checkpoint.fileSHA256(executable),
                                      romSHA256: Checkpoint.fileSHA256(rom),
-                                     configuration: vm.config.machine(firmwareMicom: micomFlash(vm) != nil).checkpointConfiguration)
+                                     configuration: vm.config.machine(firmwareMicom: micomFlash(vm) != nil).checkpointConfiguration,
+                                     overlayPath: overlay(vm).path)
     }
 
     private func checkpointPath(_ id: String) -> URL { url("vms", id, "snapshots.json") }
@@ -39,7 +40,7 @@ extension Store {
             ])
         }
         return Checkpoint.assess(saved, runtimeSHA256: identity.runtimeSHA256, romSHA256: identity.romSHA256,
-                                 configuration: identity.configuration, labels: settingLabels)
+                                 configuration: identity.configuration, overlayPath: identity.overlayPath, labels: settingLabels)
     }
 
     func validateRestore(_ vm: VMRecord, tag: String, identity: SaveStateMetadata?) throws {
@@ -49,9 +50,10 @@ extension Store {
         }
     }
 
-    func snapshots(_ id: String) throws -> [[String: Any]] {
+    func snapshots(_ id: String, expected: String? = nil) throws -> [[String: Any]] {
         try locked(id) {
             let vm = try vm(id)
+            try validateRun(latest(id), expected: expected)
             let run: RunRecord?
             let states: [[String: Any]]
             if try live(id) {
@@ -62,7 +64,7 @@ extension Store {
                 states = (node?["image"] as? [String: Any])?["snapshots"] as? [[String: Any]] ?? []
             } else {
                 run = nil
-                let overlay = url("vms", id, "emmc.qcow2")
+                let overlay = overlay(vm)
                 guard fm.fileExists(atPath: overlay.path) else { return [] }
                 states = try offlineSnapshots(overlay, qemu: HostTools.executable("qemu-img"))
             }
@@ -91,9 +93,11 @@ extension Store {
         }
     }
 
-    func snapshotCommand(_ verb: String, id: String, tag: String) throws {
+    func snapshotCommand(_ verb: String, id: String, tag: String, expected: String? = nil,
+                         before: () throws -> Void = {}) throws {
         try GuestControl.validateSnapshotName(tag)
-        try withQMP(id, timeout: 600) { vm, run, client in
+        try withQMP(id, timeout: 600, expected: expected) { vm, run, client in
+            try before()
             switch verb {
             case "rm":
                 if try GuestControl.blockNodes(client).contains(where: { $0["node-name"] as? String == GuestControl.mediaNode }) {

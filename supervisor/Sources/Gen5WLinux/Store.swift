@@ -1,6 +1,7 @@
 import Foundation
 import Gen5WControl
 import Gen5WCore
+import Gen5WRemote
 import Glibc
 import Yams
 
@@ -20,6 +21,10 @@ struct VMRecord: Codable {
     let image: String
     let created: String
     var config: VMConfig
+    var name: String?
+    var overlay: String?
+
+    var displayName: String { name ?? id }
 }
 
 struct VMConfig: Codable {
@@ -44,6 +49,7 @@ struct VMConfig: Codable {
     var audio_rate: Int?
     var audio_backend: String?
     var microphone_source: String?
+    var rear_camera: RearCameraConfiguration?
     var debugger = false
     var start_paused = false
     var pause_tzc_violation = false
@@ -62,6 +68,7 @@ struct VMConfig: Codable {
                     audioPath: audio_path ?? .off, audioInputs: audio_inputs ?? .both,
                     audioRate: audio_rate ?? 44100, audioBackend: audio_backend ?? "pa",
                     microphoneSource: microphone_source, pulseServer: server,
+                    rearCamera: rear_camera ?? RearCameraConfiguration(),
                     boardADC: board_adc ?? BoardADC(), gps: gps,
                     micomVehicleCode: micom_vehicle_code ?? 0xbd,
                     micomCountryCode: micom_country_code ?? 0x06, micomADCSample: micom_adc_sample ?? 512,
@@ -78,7 +85,7 @@ struct VMConfig: Codable {
         var defaults = try jsonObject(defaultConfig) as! [String: Any]
         let optional = ["otp_seed", "micom_diagnostic_peer", "micom_variant", "micom_flash", "micom_vehicle_events", "micom_adc_sample",
                         "micom_vehicle_code", "micom_country_code", "board_adc", "audio_path",
-                        "audio_inputs", "audio_rate", "audio_backend", "microphone_source"]
+                        "audio_inputs", "audio_rate", "audio_backend", "microphone_source", "rear_camera"]
         for (key, value) in fields {
             guard defaults[key] != nil || optional.contains(key) else { throw Failure("Unknown VM option \(key).") }
             if !(value is NSNull) { defaults[key] = value }
@@ -104,6 +111,9 @@ struct VMConfig: Codable {
         if !config.rom.isEmpty {
             config.rom = try existing(config.rom, relativeTo: base).path
             try sizedFile(URL(fileURLWithPath: config.rom), size: 128 * 1024)
+        }
+        if let image = config.rear_camera?.imagePath {
+            config.rear_camera?.image = try existing(image, relativeTo: base).path
         }
         config.otp_seed = try optionalPath(config.otp_seed)
         if let seed = config.otp_seed { try sizedFile(URL(fileURLWithPath: seed), size: 64 * 1024) }
@@ -249,15 +259,16 @@ struct Store {
 
     func validateMicom(_ vm: VMRecord) throws {
         let config = vm.config
+        guard config.micom else { return }
         let firmware = micomFlash(vm) != nil
-        if config.micom, config.micom_diagnostic_peer != true, let variant = config.micom_variant, !firmware {
+        if config.micom_diagnostic_peer != true, let variant = config.micom_variant, !firmware {
             throw Failure("The base image does not contain MICOM variant \(variant).")
         }
         let firmwareOptions = config.micom_flash != nil || config.micom_vehicle_events != nil || config.micom_adc_sample != nil
         if config.micom_diagnostic_peer != true && !firmware && firmwareOptions {
             throw Failure("MICOM firmware options require an enabled VM with supported MICOM flash.")
         }
-        if (config.micom_vehicle_code != nil || config.micom_country_code != nil) && (!config.micom || firmware) {
+        if (config.micom_vehicle_code != nil || config.micom_country_code != nil) && firmware {
             throw Failure("BSP vehicle and country codes require the identity-only MICOM peer")
         }
     }
@@ -366,14 +377,20 @@ struct Store {
     }
 
     func createVM(_ id: String, image imageID: String, config: String) throws -> VMRecord {
+        try createVM(id, image: imageID, config: VMConfig.load(config))
+    }
+
+    func createVM(_ id: String, image imageID: String, config: VMConfig,
+                  name: String? = nil, overlay: String? = nil) throws -> VMRecord {
         try checkID(id)
-        let config = try VMConfig.load(config)
         let registry = try lock(url("locks", "registry"))
         defer { try? registry.close() }
         return try locked(id) {
             let image = try image(imageID)
-            let vm = VMRecord(id: id, image: imageID, created: timestamp(), config: config)
+            let vm = VMRecord(id: id, image: imageID, created: timestamp(), config: config, name: name, overlay: overlay)
+            guard !fm.fileExists(atPath: url("vms", id).path) else { throw Failure("VM \(id) already exists.") }
             try validateMicom(vm)
+            if overlay != nil { _ = try validatedOverlay(vm, base: imagePath(image)) }
             let stage = url("vms", ".create-" + UUID().uuidString)
             try directory(stage)
             defer { try? fm.removeItem(at: stage) }
@@ -382,6 +399,89 @@ struct Store {
             try writeJSON(vm, to: stage.appendingPathComponent("vm.json"))
             try fm.moveItem(at: stage, to: url("vms", id))
             return vm
+        }
+    }
+
+    func overlay(_ vm: VMRecord) -> URL {
+        let path = vm.overlay.map { URL(fileURLWithPath: $0) } ?? url("vms", vm.id, "emmc.qcow2")
+        return path.standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    func validatedOverlay(_ vm: VMRecord, base: URL) throws -> URL {
+        let path = overlay(vm)
+        guard path != base.resolvingSymlinksInPath(), !path.path.hasPrefix(url("images").path + "/") else {
+            throw Failure("Choose a writable overlay separate from registered base images.")
+        }
+        _ = try existing(path.deletingLastPathComponent().path, directory: true)
+        return path
+    }
+
+    func consoleLease(_ id: String) throws -> FileHandle {
+        try checkID(id)
+        do { return try lock(url("locks", "console-" + id), nonblocking: true) }
+        catch is LeaseBusy { throw Failure("A console exchange is already in progress.") }
+    }
+
+    func diskLease(_ path: URL) throws -> FileHandle {
+        let key = digest(Data(path.path.utf8))
+        do { return try lock(url("locks", "disk-" + key), nonblocking: true) }
+        catch is LeaseBusy { throw Failure("Another VM owns this writable eMMC overlay.") }
+    }
+
+    func removeVM(_ id: String, retainFiles: Bool, expected: String? = nil) throws {
+        let registry = try lock(url("locks", "registry"))
+        defer { try? registry.close() }
+        try stopped(id) { _ in
+            try validateRun(latest(id), expected: expected)
+            if retainFiles {
+                try directory(url("removed-vms"), parents: true)
+                try fm.moveItem(at: url("vms", id), to: url("removed-vms", id + "-" + UUID().uuidString))
+            } else {
+                try fm.removeItem(at: url("vms", id))
+            }
+        }
+    }
+
+    func forkVM(_ id: String, name: String, expected: String? = nil) throws -> VMRecord {
+        let registry = try lock(url("locks", "registry"))
+        defer { try? registry.close() }
+        return try stopped(id) { source in
+            try validateRun(latest(id), expected: expected)
+            let sourceOverlay = overlay(source)
+            let disk = try diskLease(sourceOverlay)
+            defer { try? disk.close() }
+            let child = VMRecord(id: UUID().uuidString, image: source.image, created: timestamp(),
+                                 config: source.config, name: name)
+            let stage = url("vms", ".fork-" + UUID().uuidString)
+            try directory(stage)
+            defer { try? fm.removeItem(at: stage) }
+            try directory(stage.appendingPathComponent("runs"))
+            try fm.copyItem(at: url("vms", id, "OTP.bin"), to: stage.appendingPathComponent("OTP.bin"))
+            let metadata = url("vms", id, "snapshots.json")
+            if fm.fileExists(atPath: metadata.path),
+               var snapshots: [String: SaveStateMetadata] = try readJSON(metadata, as: Optional<[String: SaveStateMetadata]>.self) {
+                for tag in Array(snapshots.keys) where snapshots[tag]?.overlayPath == sourceOverlay.path {
+                    snapshots[tag]?.overlayPath = overlay(child).path
+                }
+                try writeJSON(snapshots, to: stage.appendingPathComponent("snapshots.json"))
+            }
+            if fm.fileExists(atPath: sourceOverlay.path) {
+                let image = try image(source.image)
+                let qemu = try HostTools.executable("qemu-img")
+                try MachineImage.prepareOverlay(sourceOverlay, backing: imagePath(image), using: qemu)
+                let destination = stage.appendingPathComponent("emmc.qcow2")
+                _ = try MachineImage.run(HostTools.executable("cp"), [
+                    "--sparse=always", "--reflink=auto", "--", sourceOverlay.path, destination.path,
+                ])
+                // The copied header can contain a path relative to an external
+                // directory. Rewrite just the backing reference to the same image.
+                _ = try MachineImage.run(qemu, [
+                    "rebase", "-u", "-F", image.format, "-b", imagePath(image).path, destination.path,
+                ])
+            }
+            try writeJSON(child, to: stage.appendingPathComponent("vm.json"))
+            try fm.moveItem(at: stage, to: url("vms", child.id))
+            return child
         }
     }
 

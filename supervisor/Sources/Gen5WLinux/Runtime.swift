@@ -2,6 +2,7 @@ import CLinux
 import Foundation
 import Gen5WControl
 import Gen5WCore
+import Gen5WRemote
 import Glibc
 import Synchronization
 
@@ -13,15 +14,18 @@ struct RunRecord: Codable {
     let runtime_sha256: String?
     let rom_sha256: String?
     let configuration: [String: String]?
+    var effectiveConfig: VMConfig? = nil
+    var overlayPath: String? = nil
 
     func socket(_ name: String) -> String { control + "/" + name }
 
     var identity: SaveStateMetadata? {
         guard let runtime_sha256, let rom_sha256, let configuration,
               !runtime_sha256.isEmpty, !rom_sha256.isEmpty else { return nil }
-        return SaveStateMetadata(created: Int64(Date().timeIntervalSince1970),
+        let creation = ISO8601DateFormatter().date(from: started)?.timeIntervalSince1970 ?? 0
+        return SaveStateMetadata(created: Int64(creation),
                                  runtimeSHA256: runtime_sha256, romSHA256: rom_sha256,
-                                 configuration: configuration)
+                                 configuration: configuration, overlayPath: overlayPath)
     }
 }
 
@@ -65,6 +69,7 @@ extension Store {
         result["run"] = run.id
         result["started"] = run.started
         result["log_dir"] = logDir.path
+        let stopping = fm.fileExists(atPath: logDir.appendingPathComponent("stop-requested").path)
         guard try live(vm.id) else {
             let path = logDir.appendingPathComponent("exit.json")
             let error: String?
@@ -83,47 +88,71 @@ extension Store {
             let client = try QMPClient(run.socket("qmp"), timeout: 1)
             let state = try GuestControl.status(client)
             result["qemu_status"] = state
-            result["status"] = state == "prelaunch" ? "paused" : state
+            result["status"] = stopping ? "stopping" : normalizedStatus(state)
             var endpoints = ["qmp": run.socket("qmp"), "uart0": run.socket("uart0"), "uart5": run.socket("uart5")]
-            if vm.config.debugger { endpoints["gdb"] = run.socket("gdb") }
-            if vm.config.vnc { endpoints["vnc"] = run.socket("vnc") }
+            let config = run.effectiveConfig ?? vm.config
+            if config.debugger { endpoints["gdb"] = run.socket("gdb") }
+            if config.vnc { endpoints["vnc"] = run.socket("vnc") }
             if let socket = try? GuestControl.adb(client) { endpoints["adb"] = socket.address }
             if (try? GuestControl.hasUSBAttached(client)) == true {
                 result["usb"] = fm.fileExists(atPath: run.socket("usb-redir.pid")) ? "passthrough" : "storage"
             }
             result["endpoints"] = endpoints
         } catch {
-            result["status"] = fm.fileExists(atPath: logDir.appendingPathComponent("ready").path) ? "unreachable" : "starting"
+            result["status"] = stopping ? "stopping" :
+                (fm.fileExists(atPath: logDir.appendingPathComponent("ready").path) ? "unreachable" : "starting")
             result["error"] = String(describing: error)
         }
         return result
     }
 
-    func withQMP<T>(_ id: String, timeout: TimeInterval = 5,
+    func withQMP<T>(_ id: String, timeout: TimeInterval = 5, expected: String? = nil,
                     _ action: (VMRecord, RunRecord, QMPClient) throws -> T) throws -> T {
         try locked(id) {
             let vm = try vm(id)
-            guard try live(id), let run = try latest(id) else { throw Failure("VM \(id) is stopped.") }
+            let latest = try latest(id)
+            try validateRun(latest, expected: expected)
+            guard try live(id), let run = latest else { throw Failure("VM \(id) is stopped.") }
             let client = try QMPClient(run.socket("qmp"), timeout: 3)
             client.setTimeout(timeout)
             return try action(vm, run, client)
         }
     }
 
-    func stop(_ id: String) throws {
-        try withQMP(id) { _, _, client in
-            _ = try client.command("quit")
-            let deadline = uptime() + 15
-            while try live(id) {
-                guard uptime() < deadline else { throw Failure("VM did not stop before the deadline.") }
-                Thread.sleep(forTimeInterval: 0.06)
-            }
+    func requestStop(_ id: String, expected: String? = nil, beforeStop: () -> Void = {}) throws -> Bool {
+        try locked(id) {
+            _ = try vm(id)
+            let run = try latest(id)
+            try validateRun(run, expected: expected)
+            guard try live(id), let run else { return false }
+            beforeStop()
+            try Data().write(to: logs(id, run).appendingPathComponent("stop-requested"), options: .atomic)
+            // Workers already live during a supervisor upgrade may predate the stop marker.
+            if run.effectiveConfig == nil { stopLegacyWorker(run) }
+            return true
         }
     }
 
-    func start(_ id: String, restore: String?) throws -> [String: Any] {
-        try locked(id) {
-            let vm = try vm(id)
+    func stopLegacyWorker(_ run: RunRecord) {
+        if let qmp = try? QMPClient(run.socket("qmp"), timeout: 0.5) { _ = try? qmp.command("quit") }
+    }
+
+    func stop(_ id: String, beforeStop: () -> Void = {}) throws {
+        let run = try latest(id)
+        guard try requestStop(id, expected: run?.id, beforeStop: beforeStop) else { throw Failure("VM \(id) is stopped.") }
+        let deadline = uptime() + 15
+        while try live(id), try latest(id)?.id == run?.id {
+            guard uptime() < deadline else { throw Failure("VM did not stop before the deadline.") }
+            Thread.sleep(forTimeInterval: 0.06)
+        }
+    }
+
+    func start(_ id: String, restore: String?, overrides: [String: Any] = [:],
+               expected: String? = nil, waitUntilReady: Bool = true) throws -> [String: Any] {
+        let (vm, run, logPath) = try locked(id) { () -> (VMRecord, RunRecord, URL) in
+            var vm = try self.vm(id)
+            try validateRun(latest(id), expected: expected)
+            try vm.config.applyOverrides(overrides)
             try validateMicom(vm)
             let lease: FileHandle
             do { lease = try self.lease(id) } catch is LeaseBusy { throw Failure("VM \(id) is already active.") }
@@ -141,7 +170,9 @@ extension Store {
             guard info.format == image.format, info.virtualSize == image.virtual_size else {
                 throw Failure("Image \(image.id) no longer matches the registered format or size.")
             }
-            let overlay = url("vms", id, "emmc.qcow2")
+            let overlay = try validatedOverlay(vm, base: base)
+            let diskLock = try diskLease(overlay)
+            defer { try? diskLock.close() }
             try MachineImage.prepareOverlay(overlay, backing: base, using: tool, relativeBacking: true)
             let identity = try checkpointIdentity(vm, qemu: qemu)
             if let restore {
@@ -152,12 +183,11 @@ extension Store {
                 try validateRestore(vm, tag: restore, identity: identity)
             }
 
-            let runID = timestamp().replacingOccurrences(of: "-", with: "").replacingOccurrences(of: ":", with: "")
-                + "-" + UUID().uuidString.prefix(8)
+            let runID = UUID().uuidString
             let control = "/tmp/g5w-" + UUID().uuidString
             let run = RunRecord(id: runID, control: control, started: timestamp(), snapshot: restore,
                                 runtime_sha256: identity.runtimeSHA256, rom_sha256: identity.romSHA256,
-                                configuration: identity.configuration)
+                                configuration: identity.configuration, effectiveConfig: vm.config, overlayPath: overlay.path)
             let logDir = logs(id, run)
             try directory(logDir)
             try directory(URL(fileURLWithPath: control))
@@ -170,7 +200,7 @@ extension Store {
             try writeJSON(run, to: url("vms", id, "latest.json"))
             var pid: pid_t = 0
             let result = withCArguments([runningBinary(), "__run", home.path, id, qemu.path]) {
-                gen5w_spawn_worker($0, lease.fileDescriptor, logFD, &pid)
+                gen5w_spawn_worker($0, lease.fileDescriptor, diskLock.fileDescriptor, logFD, &pid)
             }
             guard result == 0 else {
                 let failure = fileError("Start VM worker", result)
@@ -178,39 +208,48 @@ extension Store {
                 throw failure
             }
             launched = true
-            try lease.close()
-            let timeout: TimeInterval = restore != nil ? 600 : (identity.configuration["micom_mode"] == "firmware" ? 150 : 60)
-            let deadline = uptime() + timeout
-            do {
-                while !fm.fileExists(atPath: logDir.appendingPathComponent("ready").path) {
-                    if let exit = try? readJSON(logDir.appendingPathComponent("exit.json"), as: RunExit.self) {
-                        throw Failure(exit.error ?? "QEMU exited before it became ready.")
-                    }
-                    guard uptime() < deadline, try live(id), gen5w_should_shutdown() == 0 else {
-                        throw Failure("QEMU did not become ready.")
-                    }
-                    Thread.sleep(forTimeInterval: 0.06)
-                }
-            } catch {
-                if try live(id) { _ = kill(pid, SIGTERM) }
-                let details = (try? tail(logPath, count: 4096))?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let message = details.flatMap { $0.isEmpty ? nil : $0 } ?? String(describing: error)
-                throw Failure("QEMU startup failed: \(message) (see \(logPath.path))")
-            }
-            return try status(vm)
+            return (vm, run, logPath)
         }
+        guard waitUntilReady else { return try status(vm) }
+        let logDir = logs(id, run)
+        let timeout: TimeInterval = restore != nil ? 600 : (run.configuration?["micom_mode"] == "firmware" ? 150 : 60)
+        let deadline = uptime() + timeout
+        do {
+            while !fm.fileExists(atPath: logDir.appendingPathComponent("ready").path) {
+                if let exit = try? readJSON(logDir.appendingPathComponent("exit.json"), as: RunExit.self) {
+                    throw Failure(exit.error ?? "QEMU exited before it became ready.")
+                }
+                guard uptime() < deadline, try live(id), gen5w_should_shutdown() == 0 else {
+                    throw Failure("QEMU did not become ready.")
+                }
+                Thread.sleep(forTimeInterval: 0.06)
+            }
+        } catch {
+            _ = try? requestStop(id, expected: run.id)
+            let details = (try? tail(logPath, count: 4096))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = details.flatMap { $0.isEmpty ? nil : $0 } ?? String(describing: error)
+            throw Failure("QEMU startup failed: \(message) (see \(logPath.path))")
+        }
+        return try status(vm)
     }
 
     func worker(_ id: String, qemu binary: URL) throws {
-        guard fcntl(3, F_SETFD, FD_CLOEXEC) == 0 else { throw fileError("Worker lease") }
-        defer { _ = close(3) }
+        guard fcntl(3, F_SETFD, FD_CLOEXEC) == 0, fcntl(4, F_SETFD, FD_CLOEXEC) == 0 else {
+            throw fileError("Worker lease")
+        }
+        defer { _ = close(3); _ = close(4) }
         guard let run = try latest(id) else { throw Failure("VM has no launch record.") }
         let logDir = logs(id, run)
         let micomDir = logDir.appendingPathComponent("micom")
         let exitPath = logDir.appendingPathComponent("exit.json")
         defer { try? fm.removeItem(atPath: run.control) }
+        let stopping = logDir.appendingPathComponent("stop-requested")
+        func stopRequested() -> Bool {
+            gen5w_should_shutdown() != 0 || fm.fileExists(atPath: stopping.path)
+        }
         do {
-            let vm = try vm(id)
+            var vm = try self.vm(id)
+            vm.config = run.effectiveConfig ?? vm.config
             let c = vm.config
             let flash = micomFlash(vm)
             let help = String(decoding: try MachineImage.run(binary, ["-machine", "\(QEMUMachine.name),help"]), as: UTF8.self)
@@ -218,11 +257,15 @@ extension Store {
             if c.microphone_source != nil && !help.contains("microphone-audiodev=") {
                 throw Failure("Rebuild the QEMU runtime to enable I2S microphone input.")
             }
+            if c.rear_camera?.requiresCameraOption == true && !help.contains("rear-camera-image=") {
+                throw Failure("Rebuild the QEMU runtime to configure the rear camera.")
+            }
             let rom = try HostTools.resolveBootROM(override: c.rom, qemu: binary)
             let arguments = c.machine(firmwareMicom: flash != nil).arguments(rom: rom, otp: url("vms", id, "OTP.bin"),
-                overlay: url("vms", id, "emmc.qcow2"), control: URL(fileURLWithPath: run.control), logs: logDir,
+                overlay: overlay(vm), control: URL(fileURLWithPath: run.control), logs: logDir,
                 micomOutput: micomDir, vnc: c.vnc ? run.socket("vnc") : nil, adb: help.contains("usb-adb-chardev="),
                 debugger: c.debugger, paused: c.start_paused, restore: run.snapshot)
+                + ["-D", logDir.appendingPathComponent("trace.log").path]
             let qemu = child(binary, arguments)
             var micom: Process?
             defer {
@@ -248,10 +291,14 @@ extension Store {
                 try peer.run()
                 micom = peer
                 try MicomCompanion.waitForUART(peer, output: micomDir, log: log) {
-                    gen5w_should_shutdown() != 0
+                    stopRequested()
                 }
                 qemu.standardInput = fromMicom
                 qemu.standardOutput = toMicom
+            }
+            guard !stopRequested() else {
+                try writeJSON(RunExit(ended: timestamp(), error: nil), to: exitPath)
+                return
             }
             try qemu.run()
             // Close only the parent's copies. The children own their redirected ends.
@@ -260,7 +307,7 @@ extension Store {
                 try? pipe.fileHandleForWriting.close()
             }
             var ready = false
-            while qemu.isRunning && gen5w_should_shutdown() == 0 {
+            while qemu.isRunning && !stopRequested() {
                 if micom?.isRunning == false {
                     Thread.sleep(forTimeInterval: 0.25)
                     if qemu.isRunning { throw Failure("MICOM companion exited while QEMU was running.") }
@@ -273,13 +320,21 @@ extension Store {
                 }
                 Thread.sleep(forTimeInterval: 0.06)
             }
-            if gen5w_should_shutdown() == 0, qemu.terminationStatus != 0 {
+            if stopRequested(), qemu.isRunning {
+                if let qmp = try? QMPClient(run.socket("qmp"), timeout: 2), (try? qmp.command("quit")) != nil {
+                    let deadline = uptime() + 5
+                    while qemu.isRunning && uptime() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+                }
+                terminate(qemu)
+            }
+            if !stopRequested(), qemu.terminationStatus != 0 {
                 throw Failure("QEMU exited with status \(qemu.terminationStatus).")
             }
             try writeJSON(RunExit(ended: timestamp(), error: nil), to: exitPath)
         } catch {
-            try writeJSON(RunExit(ended: timestamp(), error: String(describing: error)), to: exitPath)
-            throw error
+            let message = stopRequested() ? nil : String(describing: error)
+            try writeJSON(RunExit(ended: timestamp(), error: message), to: exitPath)
+            if message != nil { throw error }
         }
     }
 
@@ -405,4 +460,44 @@ private func terminate(_ child: Process) {
     while child.isRunning && uptime() < deadline { Thread.sleep(forTimeInterval: 0.05) }
     if child.isRunning { _ = kill(child.processIdentifier, SIGKILL) }
     child.waitUntilExit()
+}
+
+func normalizedStatus(_ qemu: String) -> String {
+    ["prelaunch", "debug", "restore-vm", "suspended"].contains(qemu) ? "paused" : qemu
+}
+
+extension Store {
+    func diagnosticFiles(_ id: String, _ run: RunRecord) -> DiagnosticFiles {
+        let logs = logs(id, run)
+        let hostLog = logs.appendingPathComponent("host.log")
+        return DiagnosticFiles(control: URL(fileURLWithPath: run.control), logs: logs, hostLog: hostLog,
+                               micomOutput: logs.appendingPathComponent("micom"),
+                               traceFile: run.effectiveConfig == nil ? hostLog : nil)
+    }
+
+    func diagnosticRun(_ vm: VMRecord, _ run: RunRecord) -> DiagnosticRun {
+        let config = run.effectiveConfig ?? vm.config
+        return DiagnosticRun(id: run.id, apCPUs: config.cpus, debugger: config.debugger, files: diagnosticFiles(vm.id, run))
+    }
+}
+
+extension VMConfig {
+    mutating func applyOverrides(_ overrides: [String: Any]) throws {
+        if overrides["apCPUs"] != nil {
+            cpus = try boundedInt(overrides, "apCPUs", default: cpus, range: 1...4)
+        }
+        if let value = overrides["micom"] as? Bool { micom = value }
+        if let value = overrides["debugger"] as? Bool { debugger = value }
+        if let value = overrides["startPaused"] as? Bool {
+            start_paused = value
+            if value && overrides["debugger"] == nil { debugger = true }
+            if value && !debugger { throw Failure("Pause at reset requires the debugger in this profile.") }
+        }
+    }
+}
+
+func validateRun(_ run: RunRecord?, expected: String?) throws {
+    if let expected, run?.id.caseInsensitiveCompare(expected) != .orderedSame {
+        throw Failure("The run ID is stale. Refresh the VM state.")
+    }
 }

@@ -15,6 +15,7 @@
 !supervisor/Sources/CUSBRedir/
 !supervisor/Sources/Gen5WControl/
 !supervisor/Sources/Gen5WCore/
+!supervisor/Sources/Gen5WRemote/
 !supervisor/Sources/Gen5WLinux/
 !supervisor/Tests/Gen5WCoreTests/
 !supervisor/linux/smoke.sh

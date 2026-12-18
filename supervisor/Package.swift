@@ -65,6 +65,7 @@ var targets: [Target] = [
         .product(name: "Crypto", package: "swift-crypto"),
         .product(name: "CryptoExtras", package: "swift-crypto"),
     ]),
+    .target(name: "Gen5WRemote", dependencies: ["Gen5WControl", "Gen5WCore", .product(name: "Crypto", package: "swift-crypto")]),
     .testTarget(name: "Gen5WCoreTests", dependencies: ["Gen5WCore", "Gen5WControl"]),
 ]
 
@@ -72,22 +73,28 @@ var targets: [Target] = [
 products += [
     .executable(name: "gen5w", targets: ["Gen5W"]),
     .executable(name: "Gen5WDesktop", targets: ["Gen5WDesktop"]),
+    .executable(name: "gen5w-usbhelper", targets: ["Gen5WUSBHelper"]),
 ]
 dependencies.append(.package(url: "https://github.com/Lakr233/libghostty-spm.git", exact: "2.2.2026112201"))
 targets += [
-    .executableTarget(name: "Gen5W", dependencies: ["Gen5WControl"]),
+    .target(name: "Gen5WService", dependencies: ["Gen5WCore", "Gen5WControl", "Gen5WRemote"]),
+    .executableTarget(name: "Gen5W", dependencies: ["Gen5WControl", "Gen5WService", "Gen5WRemote"]),
     .executableTarget(name: "Gen5WDesktop", dependencies: [
-        "Gen5WControl", "Gen5WCore",
+        "Gen5WControl", "Gen5WCore", "Gen5WService", "Gen5WRemote", "Gen5WUSBHost",
         .product(name: "GhosttyTerminal", package: "libghostty-spm"),
     ]),
-    .testTarget(name: "Gen5WDesktopTests", dependencies: ["Gen5WDesktop", "Gen5WControl", "Gen5WCore"]),
+    // IOUSBHost-based usbredir server. macOS-only: IOKit/IOUSBHost have no
+    // Linux counterpart, so this stays out of cross-platform Gen5WCore.
+    .target(name: "Gen5WUSBHost", dependencies: ["Gen5WCore", "CUSBRedir"]),
+    .executableTarget(name: "Gen5WUSBHelper", dependencies: ["Gen5WCore", "Gen5WUSBHost"]),
+    .testTarget(name: "Gen5WDesktopTests", dependencies: ["Gen5WDesktop", "Gen5WControl", "Gen5WCore", "Gen5WService", "Gen5WRemote"]),
 ]
 #elseif os(Linux)
 products.append(.executable(name: "gen5w", targets: ["Gen5WLinux"]))
 dependencies.append(.package(url: "https://github.com/jpsim/Yams.git", exact: "6.2.2"))
 targets += [
     .target(name: "CLinux"),
-    .executableTarget(name: "Gen5WLinux", dependencies: ["CLinux", "Gen5WControl", "Gen5WCore", "Yams"]),
+    .executableTarget(name: "Gen5WLinux", dependencies: ["CLinux", "Gen5WControl", "Gen5WCore", "Gen5WRemote", "Yams"]),
 ]
 #endif
 

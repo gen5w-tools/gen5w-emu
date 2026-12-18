@@ -15,6 +15,7 @@
 #include "gen5w-clock.h"
 #include "exec/helper-proto.h"
 #include "target/arm/internals.h"
+#include "target/arm/kvm-consts.h"
 #include "target/arm/arm-powerctl.h"
 #include "target/arm/multiprocessing.h"
 
@@ -86,6 +87,15 @@ static bool is_call(ARMCPU *cpu, int exception)
      * All unclaimed FIDs return SMCCC NOT_SUPPORTED rather than vectoring. */
     return exception == EXCP_SMC && arm_current_el(&cpu->env) == 1 &&
            !arm_is_secure(&cpu->env);
+}
+
+bool gen5w_poweroff_is_call(ARMCPU *cpu, int exception)
+{
+    /* Stock BL31 parks forever for SYSTEM_OFF. The virtual board provides
+     * the final power cut through QEMU's standard SYSTEM_OFF handler.
+     * All other calls, including SYSTEM_RESET, run the stock monitor. */
+    return is_call(cpu, exception) &&
+           argument(cpu, 0) == QEMU_PSCI_0_2_FN_SYSTEM_OFF;
 }
 
 static ARMCPU *lookup(Gen5WPSCI *s, uint64_t affinity)

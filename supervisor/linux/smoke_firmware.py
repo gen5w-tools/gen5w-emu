@@ -25,6 +25,14 @@ HOME = Path(os.environ.get("GEN5W_HOME", Path.home() / ".local/share/gen5w"))
 KEY, IV = bytes(range(16)), bytes(reversed(range(16)))
 BOOT_AREA = 33_030_144
 USER_AREA = 2 * BOOT_AREA
+# Root-directory probes need only the filesystem's leading metadata, not the
+# whole partition: block group 0 holds the superblock, group descriptors,
+# bitmaps, the inode table (with the root inode) and the first data blocks
+# (with the root directory). The synthetic navi image carries two tiny files,
+# so everything a root listing touches lives in the first groups; 256 MiB
+# covers two groups with margin. A short probe cannot silently pass: reads
+# past the truncation fail loudly in debugfs.
+NAVI_PROBE_BYTES = 256 * 1024**2
 # Synthetic secure aggregate: 0x1000 + 0x2200 + 0xf400 + 0x65c00 bytes, matching
 # the bootloader fixture built below. Wrapping preserves length.
 SECURE_LEN = 0x1000 + 0x2200 + 0xF400 + 0x65C00
@@ -192,8 +200,12 @@ def parse_gpt_regions(image, scratch):
 
 
 def navi_entries(image, region, destination):
-    extract(image, region, destination)
-    listing = subprocess.run(["debugfs", "-R", "ls -p /", str(destination)],
+    offset, size = region
+    extract(image, (offset, min(size, NAVI_PROBE_BYTES)), destination)
+    # Catastrophic mode skips the allocation bitmaps, which live all over the
+    # partition and are absent past the truncation. The root listing only
+    # needs the leading metadata, so the output matches a full probe exactly.
+    listing = subprocess.run(["debugfs", "-c", "-R", "ls -p /", str(destination)],
                              check=True, text=True, capture_output=True).stdout
     return {fields[5] for line in listing.splitlines()
             if line.startswith("/") and len(fields := line.split("/")) > 5}
@@ -222,8 +234,9 @@ def check_android_wrap(region_bytes, expected_payload, apkey):
 
 def main():
     HOME.mkdir(parents=True, exist_ok=True)
-    if shutil.disk_usage(HOME).free < 33 * 1024**3:
-        raise RuntimeError("firmware build smoke test needs 33 GiB of free disk space")
+    # No free-space gate here: the Swift builder enforces its own requirement
+    # per image (unit-tested both branches without real gigabytes), which is
+    # the single source of truth. This script only asserts build behavior.
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         update = root / "update"

@@ -9,7 +9,7 @@
 
 extern char **environ;
 
-int gen5w_spawn_worker(char *const argv[], int lease, int log, pid_t *pid)
+int gen5w_spawn_worker(char *const argv[], int lease, int disk_lease, int log, pid_t *pid)
 {
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attributes;
@@ -20,14 +20,25 @@ int gen5w_spawn_worker(char *const argv[], int lease, int log, pid_t *pid)
         posix_spawn_file_actions_destroy(&actions);
         return error;
     }
+    // Move the disk lease away from the worker's reserved descriptors before
+    // dup2 changes their meanings in the child.
+    int disk_source = fcntl(disk_lease, F_DUPFD_CLOEXEC, 5);
+    if (disk_source < 0) {
+        error = errno;
+        posix_spawnattr_destroy(&attributes);
+        posix_spawn_file_actions_destroy(&actions);
+        return error;
+    }
     if (!(error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSID)) &&
         !(error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) &&
         !(error = posix_spawn_file_actions_adddup2(&actions, log, STDOUT_FILENO)) &&
         !(error = posix_spawn_file_actions_adddup2(&actions, log, STDERR_FILENO)) &&
         !(error = posix_spawn_file_actions_adddup2(&actions, lease, 3)) &&
-        !(error = posix_spawn_file_actions_addclosefrom_np(&actions, 4))) {
+        !(error = posix_spawn_file_actions_adddup2(&actions, disk_source, 4)) &&
+        !(error = posix_spawn_file_actions_addclosefrom_np(&actions, 5))) {
         error = posix_spawn(pid, argv[0], &actions, &attributes, argv, environ);
     }
+    close(disk_source);
     posix_spawnattr_destroy(&attributes);
     posix_spawn_file_actions_destroy(&actions);
     return error;

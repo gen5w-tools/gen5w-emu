@@ -1,3 +1,4 @@
+import Gen5WService
 import Gen5WCore
 import AppKit
 import GhosttyTerminal
@@ -18,7 +19,8 @@ struct LibraryView: View {
         NavigationSplitView {
             List(selection: $selection) {
                 ForEach(library.profiles) { profile in
-                    ProfileRow(profile: profile, session: library.sessions[profile.id])
+                    ProfileRow(profile: profile, session: library.sessions[profile.id],
+                               failed: library.failures[profile.id] != nil)
                         .tag(profile.id)
                         .contextMenu {
                             Button("Edit Profile…") {
@@ -32,6 +34,10 @@ struct LibraryView: View {
                                 }
                             }
                             .disabled(library.logFolder(for: profile) == nil)
+                            Button("Fork VM") {
+                                library.fork(profile, name: profile.name + " Copy")
+                            }
+                            .disabled(library.sessions[profile.id] != nil || !library.canEdit || profile.overlay.isEmpty)
                             Divider()
                             Button("Remove Profile…", role: .destructive) {
                                 removing = profile
@@ -157,6 +163,7 @@ struct LibraryView: View {
 private struct ProfileRow: View {
     let profile: VMProfile
     let session: VMSession?
+    let failed: Bool
 
     var body: some View {
         if let session {
@@ -165,11 +172,11 @@ private struct ProfileRow: View {
             Label {
                 Text(profile.name).lineLimit(1)
             } icon: {
-                Image(systemName: "display")
-                    .foregroundStyle(.secondary)
+                Image(systemName: failed ? "exclamationmark.circle.fill" : "display")
+                    .foregroundStyle(failed ? Color.red : Color.secondary)
             }
             .padding(.vertical, 4)
-            .accessibilityLabel("\(profile.name), Powered off")
+            .accessibilityLabel("\(profile.name), \(failed ? "Failed" : "Powered off")")
         }
     }
 }
@@ -207,6 +214,7 @@ private struct VMDetail: View {
     let profile: VMProfile
     let session: VMSession?
     let inspect: () -> Void
+    @State private var removingState: SavedState?
 
     var body: some View {
         if let session {
@@ -248,6 +256,8 @@ private struct VMDetail: View {
                                     Spacer()
                                     Button("Start") { library.start(profile, restore: state.name) }
                                         .disabled(!library.canEdit || state.compatibility == .incompatible)
+                                    Button("Delete…", role: .destructive) { removingState = state }
+                                        .disabled(!library.canEdit)
                                 }
                                 ForEach(state.warnings, id: \.self) { warning in
                                     Label(warning, systemImage: "questionmark.circle")
@@ -284,7 +294,17 @@ private struct VMDetail: View {
                 .background(.bar)
             }
             .navigationTitle(profile.name)
-            .navigationSubtitle("Powered off")
+            .navigationSubtitle(library.failures[profile.id] == nil ? "Powered off" : "Failed")
+            .confirmationDialog("Delete this saved state?", isPresented: Binding(
+                get: { removingState != nil },
+                set: { if !$0 { removingState = nil } }
+            ), presenting: removingState) { state in
+                Button("Delete Saved State", role: .destructive) {
+                    library.removeSavedState(profile, named: state.name)
+                }
+            } message: { state in
+                Text("‘\(state.name)’ will be permanently deleted. The VM's current disk contents will not change.")
+            }
         }
     }
 }
@@ -292,6 +312,9 @@ private struct VMDetail: View {
 private func vmStatusText(_ raw: String) -> String {
     switch raw {
     case "running": "Running"
+    case "starting": "Starting"
+    case "stopping": "Powering off"
+    case "unreachable": "Control unavailable"
     case "prelaunch": "Paused at reset"
     case "debug": "Stopped in debugger"
     case "paused": "Paused"
@@ -325,14 +348,14 @@ private struct ActiveVM: View {
                 }
                 .disabled(!session.ready || session.busy)
                 Button("Power Off…") { confirmOff = true }
-                    .disabled(session.process == nil || session.busy || session.status == "Powering off")
+                    .disabled(session.run == nil || session.busy || session.status == "stopping")
                 ActiveVMUSBMenu(library: library, session: session,
                                 showADB: { adbSocket = $0; showADBStatus = true })
                 .fixedSize()
                 .disabled(!session.ready || session.busy)
                 UARTMenu(id: profile.id, library: library)
                     .disabled(session.files == nil)
-                if let files = session.files, files.micomProcess != nil {
+                if let files = session.files, files.firmwareMicom {
                     Menu("MICOM") {
                         Button("Assert Wake Switches") {
                             library.perform(session) { try await $0.setMicomWakeInputs(true) }
@@ -351,7 +374,7 @@ private struct ActiveVM: View {
                         .disabled(session.busy || session.hasUSB)
                     Button("Restore State…") { promptSnapshot(restore: true) }
                         .disabled(session.busy || session.hasUSB)
-                    if profile.debugger, let files = session.files {
+                    if session.debugger, let files = session.files {
                         Button("Copy GDB Connect Command") {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString("target extended-remote \(files.gdb)", forType: .string)
@@ -378,22 +401,7 @@ private struct ActiveVM: View {
                 let name = snapshotName.trimmingCharacters(in: .whitespacesAndNewlines)
                 let restore = restoreSnapshot
                 library.perform(session) { control in
-                    let bootROM = library.appSettings.settings.bootROM
-                    if restore {
-                        try Core.validateRestore(named: name, profile: profile, bootROM: bootROM,
-                                                 launched: session.files?.saveState)
-                    }
-                    var metadata = session.files?.saveState
-                    if !restore {
-                        if metadata == nil { metadata = try Core.saveStateMetadata(profile, bootROM: bootROM) }
-                        metadata?.created = Int64(Date().timeIntervalSince1970)
-                    } else {
-                        metadata = nil
-                    }
                     try await control.snapshot(named: name, restore: restore)
-                    if let metadata {
-                        try SaveStateStore.record(metadata, name: name, profile: profile)
-                    }
                 }
             }
             .disabled(snapshotName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -682,6 +690,15 @@ private struct HostUSBMenu: View {
             }
             if let err = usbPassthrough.discoveryError {
                 Text("Discovery error: \(err)")
+            }
+            if !usbPassthrough.claimedOnlyDevices.isEmpty {
+                Divider()
+                Text("Claimed by macOS — capture via privileged helper:")
+                ForEach(usbPassthrough.claimedOnlyDevices) { dev in
+                    Button("\(dev.displayName) · \(dev.speed.label) · \(dev.exclusiveOwner)") {
+                        library.attachClaimedDevice(dev, to: session)
+                    }
+                }
             }
             Divider()
             Button("Refresh Host USB Devices") {

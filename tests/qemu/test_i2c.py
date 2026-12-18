@@ -207,12 +207,14 @@ def main():
                         '-nodefaults', '-display', 'none', '-serial', 'none',
                         '-dump-vmstate', str(dump)], check=True, capture_output=True)
         state = json.loads(dump.read_text())['gen5w-tcc803x-i2c']['Description']
-        assert state['version_id'] == 4
+        assert state['version_id'] == 5
         assert state['minimum_version_id'] == 1
         fields = {field['field']: field for field in state['Fields']}
         for name, count in [('words', 56), ('tr1_words', 8), ('port_words', 4)]:
             assert fields[name]['num'] == count
             assert fields[name]['size'] == 4
+        assert fields['camera_regs']['size'] == 256
+        assert fields['camera_regs']['version_id'] == 5
         for name, count in [('serdes_tx', 32), ('serdes_tx_len', 8),
                             ('serdes_pending', 8), ('serdes_pending_valid', 8),
                             ('serdes_last_cmd', 8),
@@ -230,7 +232,7 @@ def main():
                          'four shared level IRQ routes at INTIDs93..96; sibling OR, disable/re-enable and IACK',
                          'IRQs silent with CTRL enable alone and after reset with all eight sources pending',
                          'real CPU passes CMD and SR wait polls and executes the following RXR store',
-                         'VMState v4/min1 preserves controller, SerDes and SW17700 arrays; IRQ levels are derived on load'],
+                         'VMState v5/min1 preserves controller, SerDes, SW17700 and TW9990 state; IRQ levels are derived on load'],
               'migration': 'VMState schema verified; full-board transfer blocked by existing PSCI/SDHCI limitation'}
     (a.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result, indent=2))

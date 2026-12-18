@@ -1,6 +1,9 @@
 import CUSBRedir
 import Foundation
 import Gen5WControl
+#if os(macOS)
+import IOKit
+#endif
 
 public struct HostUSBDeviceInfo: Sendable, Codable, Hashable, Identifiable {
     public let bus: UInt8
@@ -132,6 +135,100 @@ public enum USBHostDiscovery {
         throw Failure("Invalid USB device specifier '\(trimmed)'. Use BUS:ADDR (e.g. 1:5) or VID:PID (e.g. 046d:c52b).")
     }
 }
+
+#if os(macOS)
+/// A USB device as seen in the IOKit registry. Unlike `HostUSBDeviceInfo`
+/// (libusb, unclaimed devices only), this includes devices a macOS driver
+/// has already claimed — e.g. a mass-storage interface owned by
+/// `IOUSBMassStorageInterfaceNub`. Registry matching/property reads need
+/// no entitlement, so this works in ad-hoc and developer-signed builds;
+/// only capturing such a device needs AccessoryAccess.
+public struct IOKitUSBDeviceInfo: Sendable, Codable, Hashable, Identifiable {
+    public let registryID: UInt64
+    public let vendorID: UInt16
+    public let productID: UInt16
+    public let deviceClass: UInt8
+    public let speed: USBDeviceSpeed
+    public let manufacturer: String
+    public let product: String
+    public let serial: String
+    public let locationID: UInt32
+    /// `UsbExclusiveOwner` of an interface, or empty when no macOS
+    /// driver owns an interface (device is available to capture).
+    public let exclusiveOwner: String
+
+    public var id: UInt64 { registryID }
+    public var vidPid: String { String(format: "%04x:%04x", vendorID, productID) }
+    public var claimedByMacOS: Bool { !exclusiveOwner.isEmpty }
+
+    public var displayName: String {
+        let parts = [manufacturer, product]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !parts.isEmpty {
+            return "\(parts.joined(separator: " ")) (\(vidPid))"
+        }
+        return "USB Device \(vidPid)"
+    }
+}
+
+public enum IOKitUSBDiscovery {
+    public static func listDevices() -> [IOKitUSBDeviceInfo] {
+        let matching = IOServiceMatching("IOUSBHostDevice")
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
+            return []
+        }
+        defer { IOObjectRelease(iterator) }
+
+        func number(_ service: io_service_t, _ key: String) -> NSNumber? {
+            IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? NSNumber
+        }
+        func string(_ service: io_service_t, _ key: String) -> String {
+            (IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String) ?? ""
+        }
+        // First interface with a UsbExclusiveOwner names the claiming driver.
+        func exclusiveOwner(of service: io_service_t) -> String {
+            var childIterator: io_iterator_t = 0
+            guard IORegistryEntryGetChildIterator(service, kIOServicePlane, &childIterator) == KERN_SUCCESS else {
+                return ""
+            }
+            defer { IOObjectRelease(childIterator) }
+            while case let child = IOIteratorNext(childIterator), child != 0 {
+                defer { IOObjectRelease(child) }
+                var className: [CChar] = Array(repeating: 0, count: 128)
+                IOObjectGetClass(child, &className)
+                guard String(cString: className) == "IOUSBHostInterface" else { continue }
+                let owner = string(child, "UsbExclusiveOwner")
+                if !owner.isEmpty { return owner }
+            }
+            return ""
+        }
+
+        var devices: [IOKitUSBDeviceInfo] = []
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            let deviceClass = UInt8(clamping: number(service, "bDeviceClass")?.intValue ?? 0)
+            if deviceClass == 9 { continue } // Hubs are not passthrough candidates.
+            var registryID: UInt64 = 0
+            _ = IORegistryEntryGetRegistryEntryID(service, &registryID)
+            let speedValue = number(service, "Device Speed")?.uint8Value ?? USBDeviceSpeed.unknown.rawValue
+            devices.append(IOKitUSBDeviceInfo(
+                registryID: registryID,
+                vendorID: UInt16(clamping: number(service, "idVendor")?.intValue ?? 0),
+                productID: UInt16(clamping: number(service, "idProduct")?.intValue ?? 0),
+                deviceClass: deviceClass,
+                speed: USBDeviceSpeed(rawValue: speedValue) ?? .unknown,
+                manufacturer: string(service, "kUSBVendorString"),
+                product: string(service, "kUSBProductString"),
+                serial: string(service, "kUSBSerialNumberString"),
+                locationID: number(service, "locationID")?.uint32Value ?? 0,
+                exclusiveOwner: exclusiveOwner(of: service)))
+        }
+        return devices.sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+    }
+}
+#endif
 
 public final class LibUSBRedirServer: USBRedirSession, @unchecked Sendable {
     public let socketPath: String

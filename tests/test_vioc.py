@@ -433,7 +433,7 @@ int main(void) {
     write(&s, ctrl(0), VIOC_RDMA_UPD | 12);
     write(&s, ctrl(0) + 0x2c, 0x7f); /* locally mask UPDD */
     vioc_display_vsf(&s, 0);
-    assert(readreg(&s, stat(0)) == VIOC_RDMA_UPDD);
+    assert(readreg(&s, stat(0)) == (VIOC_RDMA_UPDD | VIOC_RDMA_SDEOF));
     assert(!(vioc_sources(&s, 0) & (1u << 4)));
     write(&s, ctrl(0) + 0x2c, 0x7f & ~VIOC_RDMA_UPDD);
     assert(vioc_sources(&s, 0) & (1u << 4));
@@ -450,7 +450,6 @@ int main(void) {
             write(&s, cfg + 0x10, 1u << 4);
         }
     }
-    s.rdma_words[0x28 / 4] |= VIOC_RDMA_SDEOF;
     write(&s, stat(0), VIOC_RDMA_UPDD);
     assert(readreg(&s, stat(0)) == VIOC_RDMA_SDEOF);
     assert(!(vioc_sources(&s, 0) & (1u << 4)));

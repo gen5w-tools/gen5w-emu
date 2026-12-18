@@ -110,6 +110,16 @@ and a nonzero exit code. Use `logs --follow` and interactive `console` in
 text mode. VM workers detach from the invoking command and retain their state
 under `GEN5W_HOME`; use `start ID` to boot an existing stopped VM.
 
+## Connect an MCP client
+
+Use the installed `gen5w` executable with `["mcp"]` as its arguments in a
+local stdio MCP configuration. The client inherits the runtime lookup from
+`PATH` and selects the same library as the CLI through `GEN5W_HOME`.
+Use `gen5w vm ls` to inspect that library through the shared interface.
+Agents can attach to VMs created through `gen5w create` and vice versa.
+See the [shared supervisor guide](../../docs/SUPERVISOR-MCP.md) for the common
+tool schemas, examples, and verification commands.
+
 ## Control a VM
 
 - `inspect ID` shows the saved settings, live status, sockets and latest log
@@ -180,6 +190,22 @@ preserves guest-set offsets across warm resets and save states. Example
 YAML includes GPS, board ADC, and MICOM identity settings.
 [VM YAML example](vm.example.yaml)
 
+### Rear camera
+
+The stock guest receives the built-in color bars by default. Set
+`rear_camera.source` in the VM YAML when running `gen5w create`,
+`gen5w run`, or `gen5w update`.
+
+| Source | Settings |
+| --- | --- |
+| `image` | Set `rear_camera.image` to a PNG or JPEG path relative to the YAML. Omit it for the built-in image. |
+| `device` | Set `rear_camera.device` to a V4L2 capture node such as `/dev/video2`. The default is `/dev/video0`. |
+| `off` | Disable the virtual decoder and camera capture. |
+
+The user running the supervisor needs access to the V4L2 capture node.
+The VM uses color bars when live video is unavailable. Restart the VM
+to apply source changes.
+
 ### Save states and cold restore
 
 A typical experiment starts from a booted, idle Android VM:
@@ -242,8 +268,9 @@ supervisor/linux/test.sh
 ```
 
 This runs Swift tests, locked Rust tests, host-side Python unit tests and native Linux image/VM smoke test. Smoke test creates only synthetic
-firmware and disposable VM state. It needs 33 GiB of free space on
-`GEN5W_HOME` volume. To run just that integration smoke test:
+firmware and disposable VM state. `gen5w image build` enforces its own space
+requirement per build (covered by unit tests). To run just that integration
+smoke test:
 
 ```sh
 supervisor/linux/smoke.sh
@@ -279,8 +306,7 @@ export PATH="/path/to/linux-arm64/bin:$PATH"
 gen5w --help
 ```
 
-Allow 8 GiB free while compiling QEMU and 33 GiB free when running
-firmware smoke test, plus space for cached packages and architecture builds.
+Allow 8 GiB free while compiling QEMU, plus space for cached packages and architecture builds.
 
 Set `BUILD_JOBS` to control parallelism or `QEMU_VNC=off` to compile out VNC:
 

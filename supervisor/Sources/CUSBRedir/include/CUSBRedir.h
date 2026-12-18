@@ -91,6 +91,7 @@ gen5w_usbredir_aa *gen5w_usbredir_aa_create(int client_fd,
                                             const gen5w_usbredir_aa_callbacks *cbs,
                                             void *ctx);
 void gen5w_usbredir_aa_destroy(gen5w_usbredir_aa *aa);
+int gen5w_usbredir_aa_hello_received(gen5w_usbredir_aa *aa);
 int gen5w_usbredir_aa_do_read(gen5w_usbredir_aa *aa);
 int gen5w_usbredir_aa_do_write(gen5w_usbredir_aa *aa);
 int gen5w_usbredir_aa_has_data_to_write(gen5w_usbredir_aa *aa);
