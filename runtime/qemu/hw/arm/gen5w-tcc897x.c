@@ -420,6 +420,198 @@ static uint32_t tcc897x_smp_cores;
  * above 0x15101903 selects the driver's current-silicon path. */
 static const uint32_t tcc897x_rom_id[] = { 0x8971, 0, 0x15101903 };
 
+/*
+ * Mali-400 MP2 "Utgard" GPU register shell (P0).
+ *
+ * The stock kernel's mali-utgard driver expects a GPU at 0x70000000 laid out
+ * as MALI_GPU_RESOURCES_MALI400_MP2 (kernel mali_utgard.h): a GP at +0x0000,
+ * L2 at +0x1000, PMU at +0x2000, the GP/PP0/PP1 MMUs at +0x3000/+0x4000/
+ * +0x5000, and PP0/PP1 at +0x8000/+0xa000. With no model the catch-all IO
+ * region reads 0, the driver's product-id probe finds no Mali, and probe
+ * fails with -14. This shell answers the identity and the reset/power
+ * handshakes the driver polls at probe so the device enumerates and GLES
+ * contexts can be created. It runs no GPU work yet (that is P1+).
+ *
+ * Every probe handshake is poll-based: the driver busy-waits on INT_RAWSTAT
+ * (GP/PP/PMU) or on DTE_ADDR reading back (MMU). So no interrupt is wired.
+ */
+#define MALI_GP_PRODUCT   0x0b070001u  /* (MALI400_GP_PRODUCT_ID<<16) | rev */
+#define MALI_PP_PRODUCT   0xcd070001u  /* (MALI400_PP_PRODUCT_ID<<16) | rev */
+#define MALI_GP_RESET_DONE (1u << 19)  /* MALI400GP_REG_VAL_IRQ_RESET_COMPLETED */
+#define MALI_PP_RESET_DONE (1u << 12)  /* MALI400PP_REG_VAL_IRQ_RESET_COMPLETED */
+
+static struct {
+    uint32_t gp_rawstat;
+    uint32_t pp_rawstat[2];
+    uint32_t pmu_rawstat;
+    uint32_t mmu_dte[3];      /* 0 = GP, 1 = PP0, 2 = PP1 */
+    uint32_t mmu_status[3];
+    uint32_t gp_frame[6];     /* VSCL s/e, PLBUCL s/e, PLBU_ALLOC s/e (0x00..0x14) */
+} tcc897x_mali;
+
+/*
+ * P1 capture scaffolding. When MALI_GP_CAPTURE=<path> is set, the first GP
+ * job's VS and PLBU command lists are dumped (MMU-translated) to <path>.vscl
+ * and <path>.plbu for offline reversing against the Lima GP command stream.
+ * ponytail: throwaway instrumentation; the GP executor reads these streams
+ * directly once it exists. The stream addresses are GPU VAs, so each 4 KiB
+ * page is walked through the GP MMU (2-level, 4 KiB pages) to its PA.
+ */
+static uint32_t mali_mmu_xlate(uint32_t dte_pa, uint32_t va)
+{
+    uint32_t dte = 0, pte = 0;
+    cpu_physical_memory_read(dte_pa + ((va >> 22) << 2), &dte, 4);
+    cpu_physical_memory_read((dte & 0xfffff000u) + (((va >> 12) & 0x3ff) << 2),
+                             &pte, 4);
+    return (pte & 0xfffff000u) | (va & 0xfffu);
+}
+
+static void mali_gp_dump(const char *path, uint32_t va_s, uint32_t va_e)
+{
+    uint32_t dte = tcc897x_mali.mmu_dte[0], va;
+    uint8_t page[0x1000];
+    FILE *f;
+
+    if (va_e <= va_s || va_e - va_s > 0x100000) {   /* sanity: <= 1 MiB */
+        return;
+    }
+    f = fopen(path, "wb");
+    if (!f) {
+        return;
+    }
+    for (va = va_s & ~0xfffu; va < va_e; va += 0x1000) {
+        cpu_physical_memory_read(mali_mmu_xlate(dte, va), page, sizeof(page));
+        fwrite(page, 1, sizeof(page), f);
+    }
+    fclose(f);
+}
+
+static void mali_gp_capture(void)
+{
+    const char *path = getenv("MALI_GP_CAPTURE");
+    static int done;
+    char p[512];
+
+    if (!path || done) {
+        return;
+    }
+    done = 1;
+    snprintf(p, sizeof(p), "%s.vscl", path);
+    mali_gp_dump(p, tcc897x_mali.gp_frame[0], tcc897x_mali.gp_frame[1]);
+    snprintf(p, sizeof(p), "%s.plbu", path);
+    mali_gp_dump(p, tcc897x_mali.gp_frame[2], tcc897x_mali.gp_frame[3]);
+    fprintf(stderr, "[MALI-CAP] GP job: vscl va=%08x..%08x plbu va=%08x..%08x "
+            "dte=%08x\n", tcc897x_mali.gp_frame[0], tcc897x_mali.gp_frame[1],
+            tcc897x_mali.gp_frame[2], tcc897x_mali.gp_frame[3],
+            tcc897x_mali.mmu_dte[0]);
+}
+
+static void tcc897x_mali_reset(void *opaque)
+{
+    memset(&tcc897x_mali, 0, sizeof(tcc897x_mali));
+}
+
+static uint64_t tcc897x_mali_read(void *opaque, hwaddr a, unsigned size)
+{
+    if (a < 0x1000) {                       /* GP mgmt */
+        switch (a) {
+        case 0x6c: return MALI_GP_PRODUCT;  /* VERSION */
+        case 0x24: return tcc897x_mali.gp_rawstat; /* INT_RAWSTAT */
+        case 0x68: return 0;                /* STATUS: idle */
+        }
+        return 0;
+    }
+    if (a >= 0x2000 && a < 0x3000) {        /* PMU */
+        switch (a - 0x2000) {
+        case 0x08: return 0;                /* STATUS: all cores powered */
+        case 0x10: return tcc897x_mali.pmu_rawstat; /* INT_RAWSTAT */
+        }
+        return 0;
+    }
+    if (a >= 0x3000 && a < 0x6000) {        /* GP/PP0/PP1 MMU */
+        unsigned i = (a - 0x3000) >> 12;
+        switch (a & 0xfff) {
+        case 0x00: return tcc897x_mali.mmu_dte[i] & 0xfffff000u; /* DTE_ADDR */
+        case 0x04: return tcc897x_mali.mmu_status[i];           /* STATUS */
+        }
+        return 0;
+    }
+    if (a >= 0x8000 && a < 0xc000) {        /* PP0/PP1, mgmt regs at +0x1000 */
+        unsigned pp = (a - 0x8000) >> 13;
+        switch ((a - 0x8000) & 0x1fff) {
+        case 0x1000: return MALI_PP_PRODUCT;            /* VERSION */
+        case 0x1008: return 0;                          /* STATUS: idle */
+        case 0x1020: return tcc897x_mali.pp_rawstat[pp]; /* INT_RAWSTAT */
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static void tcc897x_mali_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
+{
+    if (a < 0x1000) {                       /* GP mgmt */
+        if (a <= 0x14) {                    /* VSCL/PLBUCL/PLBU_ALLOC frame regs */
+            tcc897x_mali.gp_frame[a >> 2] = v;
+        } else if (a == 0x20) {             /* CMD */
+            if (v & ((1u << 5) | (1u << 10)))       /* RESET / SOFT_RESET */
+                tcc897x_mali.gp_rawstat |= MALI_GP_RESET_DONE;
+            else if (v & ((1u << 0) | (1u << 1))) { /* START_VS / START_PLBU */
+                fprintf(stderr, "[MALI] GP job start (cmd=%08x)\n", (uint32_t)v);
+                mali_gp_capture();
+            }
+        } else if (a == 0x28) {             /* INT_CLEAR */
+            tcc897x_mali.gp_rawstat &= ~(uint32_t)v;
+        }
+        return;
+    }
+    if (a >= 0x2000 && a < 0x3000) {        /* PMU */
+        unsigned r = a - 0x2000;
+        if (r == 0x00 || r == 0x04)         /* POWER_UP / POWER_DOWN: command done */
+            tcc897x_mali.pmu_rawstat |= 1u;
+        else if (r == 0x18)                 /* INT_CLEAR */
+            tcc897x_mali.pmu_rawstat &= ~(uint32_t)v;
+        return;
+    }
+    if (a >= 0x3000 && a < 0x6000) {        /* GP/PP0/PP1 MMU */
+        unsigned i = (a - 0x3000) >> 12;
+        switch (a & 0xfff) {
+        case 0x00: tcc897x_mali.mmu_dte[i] = v; break;      /* DTE_ADDR */
+        case 0x08:                                          /* COMMAND */
+            switch (v) {
+            case 6: tcc897x_mali.mmu_dte[i] = 0;            /* HARD_RESET */
+                    tcc897x_mali.mmu_status[i] = 0; break;
+            case 0: tcc897x_mali.mmu_status[i] |= 1u << 0; break; /* ENABLE_PAGING */
+            case 1: tcc897x_mali.mmu_status[i] &= ~(1u << 0); break; /* DISABLE_PAGING */
+            case 2: tcc897x_mali.mmu_status[i] |= 1u << 2; break; /* ENABLE_STALL */
+            case 3: tcc897x_mali.mmu_status[i] &= ~(1u << 2); break; /* DISABLE_STALL */
+            }
+            break;
+        }
+        return;
+    }
+    if (a >= 0x8000 && a < 0xc000) {        /* PP0/PP1 */
+        unsigned pp = (a - 0x8000) >> 13;
+        hwaddr sub = (a - 0x8000) & 0x1fff;
+        if (sub == 0x100c) {                /* CTRL_MGMT */
+            if (v & ((1u << 5) | (1u << 7)))     /* FORCE_RESET / SOFT_RESET */
+                tcc897x_mali.pp_rawstat[pp] |= MALI_PP_RESET_DONE;
+            else if (v & (1u << 6))              /* START_RENDERING */
+                fprintf(stderr, "[MALI] PP%u job start\n", pp);
+        } else if (sub == 0x1024) {         /* INT_CLEAR */
+            tcc897x_mali.pp_rawstat[pp] &= ~(uint32_t)v;
+        }
+        return;
+    }
+}
+
+static const MemoryRegionOps tcc897x_mali_ops = {
+    .read = tcc897x_mali_read,
+    .write = tcc897x_mali_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static void tcc897x_init(MachineState *machine)
 {
     unsigned n = machine->smp.cpus;
@@ -432,6 +624,7 @@ static void tcc897x_init(MachineState *machine)
     MemoryRegion *pmu = g_new(MemoryRegion, 1);
     MemoryRegion *rom = g_new(MemoryRegion, 1);
     MemoryRegion *gpio = g_new(MemoryRegion, 1);
+    MemoryRegion *mali = g_new(MemoryRegion, 1);
 
     memory_region_add_subregion(sysmem, TCC897X_RAM_BASE, machine->ram);
     memory_region_init_ram(sram, NULL, "tcc897x.sram", TCC897X_SRAM_SIZE,
@@ -459,6 +652,12 @@ static void tcc897x_init(MachineState *machine)
     tcc897x_smp_cores = cpu_to_le32(n);
     rom_add_blob_fixed("tcc897x.smp-cores", &tcc897x_smp_cores, 4,
                        TCC897X_SRAM_BASE + 0x60);
+    /* Mali-400 MP2 GPU register shell at the bottom of the IO window; overlays
+     * the catch-all below so the mali-utgard driver identifies the GPU. */
+    memory_region_init_io(mali, NULL, &tcc897x_mali_ops, NULL, "tcc897x.mali",
+                          0x30000);
+    memory_region_add_subregion(sysmem, TCC897X_IO_BASE, mali);
+    qemu_register_reset(tcc897x_mali_reset, NULL);
     /* Every unmodelled register reads 0; run with -d unimp to list them. */
     create_unimplemented_device("tcc897x-io", TCC897X_IO_BASE, TCC897X_IO_SIZE);
 
