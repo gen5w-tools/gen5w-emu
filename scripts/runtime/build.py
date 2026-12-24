@@ -135,6 +135,10 @@ line = "arm_ss.add(when: 'CONFIG_GEN5W_TCC803X', if_true: files('gen5w-tcc803x.c
 if line not in meson.read_text():
     with meson.open('a') as f:
         f.write('\n' + line)
+tcc897x_line = "arm_ss.add(when: 'CONFIG_GEN5W_TCC803X', if_true: files('gen5w-tcc897x.c'))\n"
+if tcc897x_line not in meson.read_text():
+    with meson.open('a') as f:
+        f.write(tcc897x_line)
 cm4_line = "arm_ss.add(when: 'CONFIG_GEN5W_TCC803X', if_true: files('gen5w-cm4-config.c'))\n"
 if cm4_line not in meson.read_text():
     with meson.open('a') as f:
@@ -285,8 +289,7 @@ if 'config GEN5W_TCC803X\n' not in kconfig.read_text():
         f.write('\nconfig GEN5W_TCC803X\n    bool\n    select ARM_GIC\n    select PL011\n')
 config_text = kconfig.read_text()
 prefix, owned_config = config_text.split('config GEN5W_TCC803X\n', 1)
-owned_config = owned_config.replace('    select SERIAL_MM\n', '    select PL011\n')
-for symbol in ['USB_DWC2', 'USB_OHCI_SYSBUS', 'USB_STORAGE_CLASSIC', 'OR_IRQ', 'SPLIT_IRQ', 'ARM_V7M']:
+for symbol in ['UNIMP', 'SERIAL_MM', 'USB_HID', 'USB_DWC2', 'USB_OHCI_SYSBUS', 'USB_STORAGE_CLASSIC', 'OR_IRQ', 'SPLIT_IRQ', 'ARM_V7M']:
     if f'    select {symbol}\n' not in owned_config:
         owned_config = owned_config.replace('    bool\n', f'    bool\n    select {symbol}\n', 1)
 if '    select USB_EHCI_SYSBUS\n' not in owned_config:

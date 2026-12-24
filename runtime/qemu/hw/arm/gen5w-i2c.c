@@ -53,6 +53,9 @@ struct Gen5WI2C {
     /* Stock display peripherals on MASTER1 (bus 1). Default off
      * preserves the existing transfer behavior on all buses. */
     bool serdes_strap;
+    /* TCC897x kernel polls SR Hw0 (interrupt flag) for transfer completion
+     * instead of the port-config IRQ status word. */
+    bool sr_if_on_complete;
     uint32_t words[56];
     uint32_t tr1_words[8];
     uint32_t port_words[4];
@@ -498,7 +501,7 @@ complete:
              * (clear Hw7/RXACK) for ack_check. CMD storage keeps only
              * bit0 so later CMD/SR polls never hit the transfer-poll
              * boundary. */
-            words[5] = 0x00;
+            words[5] = s->sr_if_on_complete;
             s->port_words[0x0c / 4] |= (1u << w->bus);
             words[3] = value & 1u;
             return;
@@ -695,6 +698,7 @@ static const Property i2c_properties[] = {
     DEFINE_PROP_BOOL("rear-camera", Gen5WI2C, rear_camera, false),
     DEFINE_PROP_BOOL("empty-bus", Gen5WI2C, empty_bus, false),
     DEFINE_PROP_BOOL("serdes-strap", Gen5WI2C, serdes_strap, false),
+    DEFINE_PROP_BOOL("sr-if-on-complete", Gen5WI2C, sr_if_on_complete, false),
 };
 static void i2c_class_init(ObjectClass *oc, const void *data)
 {
