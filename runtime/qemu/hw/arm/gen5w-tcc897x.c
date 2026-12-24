@@ -29,6 +29,12 @@
 #include "system/runstate.h"
 #include "target/arm/cpu.h"
 #include "target/arm/gtimer.h"
+#include "target/arm/internals.h"
+#include "hw/intc/arm_gic_common.h"
+#include "block/thread-pool.h"
+#include "qemu/main-loop.h"
+#include "qemu/thread.h"
+#include "gen5w-utgard.h"
 
 #define TCC897X_RAM_BASE   0x80000000u
 #define TCC897X_IO_BASE    0x70000000u
@@ -421,105 +427,581 @@ static uint32_t tcc897x_smp_cores;
 static const uint32_t tcc897x_rom_id[] = { 0x8971, 0, 0x15101903 };
 
 /*
- * Mali-400 MP2 "Utgard" GPU register shell (P0).
+ * Mali-400 MP2 "Utgard" GPU.
  *
  * The stock kernel's mali-utgard driver expects a GPU at 0x70000000 laid out
  * as MALI_GPU_RESOURCES_MALI400_MP2 (kernel mali_utgard.h): a GP at +0x0000,
  * L2 at +0x1000, PMU at +0x2000, the GP/PP0/PP1 MMUs at +0x3000/+0x4000/
  * +0x5000, and PP0/PP1 at +0x8000/+0xa000. With no model the catch-all IO
  * region reads 0, the driver's product-id probe finds no Mali, and probe
- * fails with -14. This shell answers the identity and the reset/power
- * handshakes the driver polls at probe so the device enumerates and GLES
- * contexts can be created. It runs no GPU work yet (that is P1+).
+ * fails with -14.
  *
- * Every probe handshake is poll-based: the driver busy-waits on INT_RAWSTAT
- * (GP/PP/PMU) or on DTE_ADDR reading back (MMU). So no interrupt is wired.
+ * State of the model: the identity, reset and power handshakes the driver
+ * polls at probe, and job hand-off. Jobs execute on the host CPU
+ * (gen5w-utgard.h): GP jobs shade the vertices and record the frame's draws,
+ * PP jobs rasterise them and write the tiles back. A job runs on a host
+ * thread while the guest goes on, and its interrupt follows when it is done.
+ * What the executor does not model (depth and stencil tests among others) is
+ * reported once per kind.
+ *
+ * Revision r1p1 is assumed, not read from a unit.
  */
-#define MALI_GP_PRODUCT   0x0b070001u  /* (MALI400_GP_PRODUCT_ID<<16) | rev */
-#define MALI_PP_PRODUCT   0xcd070001u  /* (MALI400_PP_PRODUCT_ID<<16) | rev */
+#define MALI_GP_PRODUCT   0x0b070101u  /* (MALI400_GP_PRODUCT_ID<<16) | r1p1 */
+#define MALI_PP_PRODUCT   0xcd070101u  /* (MALI400_PP_PRODUCT_ID<<16) | r1p1 */
 #define MALI_GP_RESET_DONE (1u << 19)  /* MALI400GP_REG_VAL_IRQ_RESET_COMPLETED */
 #define MALI_PP_RESET_DONE (1u << 12)  /* MALI400PP_REG_VAL_IRQ_RESET_COMPLETED */
+#define MALI_PP_END_OF_FRAME 1u        /* MALI200_REG_VAL_IRQ_END_OF_FRAME */
 
 static struct {
-    uint32_t gp_rawstat;
-    uint32_t pp_rawstat[2];
+    uint32_t gp_rawstat, gp_mask;
+    uint32_t pp_rawstat[2], pp_mask[2];
     uint32_t pmu_rawstat;
+    uint32_t stopped;         /* bit per core (as below): bus stopped until a reset */
     uint32_t mmu_dte[3];      /* 0 = GP, 1 = PP0, 2 = PP1 */
     uint32_t mmu_status[3];
-    uint32_t gp_frame[6];     /* VSCL s/e, PLBUCL s/e, PLBU_ALLOC s/e (0x00..0x14) */
+    /* Registers with no behaviour of their own read back what was written
+     * (the driver's hard reset tests that on a performance counter limit). */
+    uint32_t gp_reg[0x40];    /* 0x00: VSCL s/e, PLBUCL s/e, PLBU_ALLOC s/e */
+    uint32_t pp_reg[2][0x100]; /* frame at 0x000, write-back units at 0x100.. */
+    uint32_t pp_mgmt[2][0x40]; /* 0x1000.. */
 } tcc897x_mali;
+static qemu_irq tcc897x_mali_gp_irq, tcc897x_mali_pp_irq[2];
+static UtgardExec tcc897x_utgard;
+static const uint8_t *tcc897x_ram;      /* guest RAM in host memory */
+static uint64_t tcc897x_ram_size;
 
 /*
- * P1 capture scaffolding. When MALI_GP_CAPTURE=<path> is set, the first GP
- * job's VS and PLBU command lists are dumped (MMU-translated) to <path>.vscl
- * and <path>.plbu for offline reversing against the Lima GP command stream.
- * ponytail: throwaway instrumentation; the GP executor reads these streams
- * directly once it exists. The stream addresses are GPU VAs, so each 4 KiB
- * page is walked through the GP MMU (2-level, 4 KiB pages) to its PA.
+ * Jobs read and write guest RAM only, never device registers. The parts of a
+ * fragment job read from several threads at once, so reads come straight from
+ * host memory. Writes come from the one thread that runs the job and go
+ * through the memory API, which marks the pages dirty. That thread is not a
+ * CPU's and does not hold the big lock: RAM needs neither.
  */
-static uint32_t mali_mmu_xlate(uint32_t dte_pa, uint32_t va)
+static bool mali_ram_io(void *opaque, uint64_t pa, void *data, size_t size,
+                        bool write)
 {
-    uint32_t dte = 0, pte = 0;
-    cpu_physical_memory_read(dte_pa + ((va >> 22) << 2), &dte, 4);
-    cpu_physical_memory_read((dte & 0xfffff000u) + (((va >> 12) & 0x3ff) << 2),
-                             &pte, 4);
-    return (pte & 0xfffff000u) | (va & 0xfffu);
+    if (pa < TCC897X_RAM_BASE || pa - TCC897X_RAM_BASE > tcc897x_ram_size ||
+        size > tcc897x_ram_size - (pa - TCC897X_RAM_BASE)) {
+        return false;
+    }
+    if (write) {
+        cpu_physical_memory_write(pa, data, size);
+    } else {
+        memcpy(data, tcc897x_ram + (pa - TCC897X_RAM_BASE), size);
+    }
+    return true;
 }
 
-static void mali_gp_dump(const char *path, uint32_t va_s, uint32_t va_e)
-{
-    uint32_t dte = tcc897x_mali.mmu_dte[0], va;
-    uint8_t page[0x1000];
-    FILE *f;
+/*
+ * The parts of a fragment job, drawn on MALI_THREADS threads (default: half
+ * the host's processors, or all but six of them if that is more, 12 at most;
+ * 1 draws on the calling thread alone as one part). The calling thread and
+ * the pool's each take the next part until none is left. One job runs at a
+ * time (mali_jobs below).
+ */
+static ThreadPool *tcc897x_mali_pool;
+static unsigned tcc897x_mali_threads;
+static struct {
+    void (*fn)(void *arg, unsigned i);
+    void *arg;
+    unsigned n, next;
+} mali_work;
 
-    if (va_e <= va_s || va_e - va_s > 0x100000) {   /* sanity: <= 1 MiB */
+static int mali_pull(void *opaque)
+{
+    for (;;) {
+        unsigned i = qatomic_fetch_inc(&mali_work.next);
+
+        if (i >= mali_work.n) {
+            return 0;
+        }
+        mali_work.fn(mali_work.arg, i);
+    }
+}
+
+static void mali_parallel(void *opaque, void (*fn)(void *arg, unsigned i),
+                          void *arg, unsigned n)
+{
+    mali_work.fn = fn;
+    mali_work.arg = arg;
+    mali_work.n = n;
+    mali_work.next = 0;
+    for (unsigned t = 1; t < tcc897x_mali_threads && t < n; t++) {
+        thread_pool_submit(tcc897x_mali_pool, mali_pull, NULL, NULL);
+    }
+    mali_pull(NULL);
+    thread_pool_wait(tcc897x_mali_pool);
+}
+
+static void mali_parallel_init(void)
+{
+    const char *s = getenv("MALI_THREADS");
+    /* Not g_get_num_processors(): on Apple silicon it counts one kind of core only. */
+    int cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    /*
+     * Measured on 18 processors with jobs finishing on their own thread: a
+     * drag gives 23 screen updates a second on 8 threads and 30 on 12. Six
+     * are left for the guest's two processors and the rest of QEMU.
+     */
+    int threads = s ? atoi(s) : MIN(12, MAX(cpus / 2, cpus - 6));
+
+    if (threads < 2) {
         return;
     }
-    f = fopen(path, "wb");
+    tcc897x_mali_threads = MIN(threads, 64);
+    tcc897x_mali_pool = thread_pool_new();
+    thread_pool_set_max_threads(tcc897x_mali_pool, tcc897x_mali_threads - 1);
+    tcc897x_utgard.parallel = mali_parallel;
+    /*
+     * Two parts a thread: a thread whose part had little to draw takes another.
+     * Measured on captured frames: more parts help a frame whose rows differ
+     * in work and cost an even one a few percent.
+     */
+    tcc897x_utgard.parts = tcc897x_mali_threads * 2;
+}
+
+/* Host diagnosis: what the executor could not do, each message once. */
+static void mali_report(void)
+{
+    static const char *last;
+    static unsigned faults;
+    static uint64_t seen;
+    static uint32_t pp_seen[3];
+
+    if (tcc897x_utgard.gp_seen != seen) {
+        seen = tcc897x_utgard.gp_seen;
+        fprintf(stderr, "[MALI] vertex shader operations seen: %016" PRIx64 "\n",
+                seen);
+    }
+    if (memcmp(pp_seen, tcc897x_utgard.pp_seen, sizeof(pp_seen))) {
+        memcpy(pp_seen, tcc897x_utgard.pp_seen, sizeof(pp_seen));
+        fprintf(stderr, "[MALI] fragment shader operations seen: %08x %08x %08x\n",
+                pp_seen[0], pp_seen[1], pp_seen[2]);
+    }
+    if (tcc897x_utgard.unsupported && tcc897x_utgard.unsupported != last) {
+        last = tcc897x_utgard.unsupported;
+        fprintf(stderr, "[MALI] unsupported: %s\n", last);
+    }
+    if (tcc897x_utgard.m.fault && faults < 8) {
+        faults++;
+        fprintf(stderr, "[MALI] job stopped, no mapping at %08x\n",
+                tcc897x_utgard.m.fault_va);
+    }
+}
+
+static void mali_irq_update(void)
+{
+    qemu_set_irq(tcc897x_mali_gp_irq,
+                 (tcc897x_mali.gp_rawstat & tcc897x_mali.gp_mask) != 0);
+    for (unsigned i = 0; i < 2; i++) {
+        qemu_set_irq(tcc897x_mali_pp_irq[i],
+                     (tcc897x_mali.pp_rawstat[i] & tcc897x_mali.pp_mask[i]) != 0);
+    }
+}
+
+/* The driver only writes PP frame registers that differ from these reset
+ * values (mali_frame_registers_reset_values in the kernel's mali_pp.c). */
+static void mali_pp_reset(unsigned pp)
+{
+    memset(tcc897x_mali.pp_reg[pp], 0, sizeof(tcc897x_mali.pp_reg[pp]));
+    tcc897x_mali.pp_reg[pp][0x0c / 4] = 0x2;
+    tcc897x_mali.pp_reg[pp][0x48 / 4] = 0x75;
+}
+
+/*
+ * Job capture for offline replay. With MALI_CAPTURE=<prefix> each GP and PP
+ * job start writes <prefix>-NNNN-{gp,pp0,pp1}.bin: four header words (magic,
+ * core, page directory address, register count), the job's registers, then
+ * every page the core's MMU maps as (va, 4096 bytes). The job executors are
+ * developed against these files without booting Android.
+ * MALI_CAPTURE_ARM=<file> waits until that file exists; MALI_CAPTURE_SKIP=<n>
+ * then skips n jobs; MALI_CAPTURE_MAX=<n> stops after n files (default 24).
+ * MALI_CAPTURE_NEW=1 keeps only GP jobs whose vertex shader used an operation
+ * no earlier job had; those are written after the job ran, so the outputs are
+ * already in them.
+ * ponytail: throwaway instrumentation that dumps the whole address space per
+ * job (tens of MiB); narrow it to the pages a job reads if that gets too big.
+ */
+static void mali_capture(unsigned core, uint32_t dte_pa, const uint32_t *regs,
+                         uint32_t nregs)
+{
+    static const char *const names[] = { "gp", "pp0", "pp1" };
+    static int skip = -1, left;
+    static int seq;
+    const char *prefix = getenv("MALI_CAPTURE"), *arm = getenv("MALI_CAPTURE_ARM");
+    uint32_t hdr[4] = { 0x31424a4d /* "MJB1" */, core, dte_pa, nregs };
+    uint32_t dir[1024], tab[1024];
+    uint8_t page[0x1000];
+    char p[600];
+    FILE *f;
+
+    if (!prefix || (arm && access(arm, F_OK) != 0)) {
+        return;
+    }
+    if (skip < 0) {
+        const char *s = getenv("MALI_CAPTURE_SKIP");
+        const char *m = getenv("MALI_CAPTURE_MAX");
+
+        skip = s ? atoi(s) : 0;
+        left = m ? atoi(m) : 24;
+    }
+    if (seq++ < skip || left <= 0) {
+        return;
+    }
+    left--;
+    snprintf(p, sizeof(p), "%s-%04d-%s.bin", prefix, seq - 1, names[core]);
+    f = fopen(p, "wb");
     if (!f) {
         return;
     }
-    for (va = va_s & ~0xfffu; va < va_e; va += 0x1000) {
-        cpu_physical_memory_read(mali_mmu_xlate(dte, va), page, sizeof(page));
-        fwrite(page, 1, sizeof(page), f);
+    fwrite(hdr, 4, 4, f);
+    fwrite(regs, 4, nregs, f);
+    cpu_physical_memory_read(dte_pa, dir, sizeof(dir));
+    for (unsigned d = 0; d < 1024; d++) {
+        if (!(dir[d] & 1)) {                /* MALI_MMU_FLAGS_PRESENT */
+            continue;
+        }
+        cpu_physical_memory_read(dir[d] & 0xfffff000u, tab, sizeof(tab));
+        for (unsigned t = 0; t < 1024; t++) {
+            uint32_t va = d << 22 | t << 12;
+
+            if (!(tab[t] & 1)) {
+                continue;
+            }
+            cpu_physical_memory_read(tab[t] & 0xfffff000u, page, sizeof(page));
+            fwrite(&va, 4, 1, f);
+            fwrite(page, 1, sizeof(page), f);
+        }
     }
     fclose(f);
 }
 
-static void mali_gp_capture(void)
-{
-    const char *path = getenv("MALI_GP_CAPTURE");
-    static int done;
-    char p[512];
+/*
+ * Jobs run on a thread of their own, one at a time and in the order the
+ * guest started them, so the guest runs on while a job draws. The executor
+ * then reads and writes guest RAM beside the guest, as the GPU does: the
+ * driver leaves a job's memory alone until the job's interrupt.
+ *
+ * What would disturb a running job on the GPU (a reset or a bus stop of its
+ * core, a stall or a new page directory on its MMU) waits here until the job
+ * is done, so the job looks as if it had finished just before. The driver
+ * stalls an MMU whenever a process frees GPU memory while one of its jobs
+ * runs; MALI_STATS=1 counts these waits.
+ * ponytail: such a wait lasts the whole job, where the GPU stalls within a
+ * few bus cycles; give the executor a point to stop at if the waits get long.
+ *
+ * MALI_ASYNC=0 runs every job inside the register write that starts it, with
+ * its interrupt at once. All of this state is under the big lock; a job
+ * itself runs without it.
+ */
+typedef struct MaliJob {
+    uint32_t dte;               /* page directory when the job started */
+    uint32_t start;             /* GP: the START_VS and START_PLBU bits */
+    uint32_t regs[0x100];       /* GP: six frame registers, then start; PP: all */
+    int64_t ns;                 /* PP: time in the executor */
+} MaliJob;
+static struct {
+    MaliJob job[3];             /* 0 = GP, 1 = PP0, 2 = PP1 */
+    uint8_t queue[3];           /* cores with a job to run, oldest first */
+    unsigned queued;
+    uint32_t busy;              /* bit per core: started, interrupt not raised yet */
+    QemuCond work, done;
+    bool sync;
+    uint32_t waits;             /* host diagnosis */
+    int64_t wait_ns;
+} mali_jobs;
 
-    if (!path || done) {
+/* Returns when none of these cores has a job. Lets go of the big lock while
+ * it waits, so other register accesses can come in between. */
+static void mali_job_wait(uint32_t cores)
+{
+    int64_t t;
+
+    if (!(mali_jobs.busy & cores)) {
         return;
     }
-    done = 1;
-    snprintf(p, sizeof(p), "%s.vscl", path);
-    mali_gp_dump(p, tcc897x_mali.gp_frame[0], tcc897x_mali.gp_frame[1]);
-    snprintf(p, sizeof(p), "%s.plbu", path);
-    mali_gp_dump(p, tcc897x_mali.gp_frame[2], tcc897x_mali.gp_frame[3]);
-    fprintf(stderr, "[MALI-CAP] GP job: vscl va=%08x..%08x plbu va=%08x..%08x "
-            "dte=%08x\n", tcc897x_mali.gp_frame[0], tcc897x_mali.gp_frame[1],
-            tcc897x_mali.gp_frame[2], tcc897x_mali.gp_frame[3],
-            tcc897x_mali.mmu_dte[0]);
+    t = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    do {
+        qemu_cond_wait_bql(&mali_jobs.done);
+    } while (mali_jobs.busy & cores);
+    mali_jobs.waits++;
+    mali_jobs.wait_ns += qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - t;
+}
+
+/* Host diagnosis: each kind of fragment job (size, write-back units), once. */
+static void mali_pp_describe(const uint32_t *r)
+{
+    static uint32_t seen[64][26];
+    static unsigned nseen;
+    uint32_t kind[26] = { tcc897x_utgard.pp.width, tcc897x_utgard.pp.height,
+                          r[0x0c / 4], r[0x28 / 4], r[0x2c / 4], r[0x44 / 4] };
+
+    for (unsigned k = 0; k < 3; k++) {      /* all of a unit but its address */
+        const uint32_t *wb = r + 0x100 / 4 * (k + 1);
+
+        kind[6 + k * 6] = wb[0];
+        memcpy(&kind[7 + k * 6], &wb[2], 5 * 4);
+    }
+    for (unsigned i = 0; i < nseen; i++) {
+        if (!memcmp(seen[i], kind, sizeof(kind))) {
+            return;
+        }
+    }
+    if (nseen == ARRAY_SIZE(seen)) {
+        return;
+    }
+    memcpy(seen[nseen++], kind, sizeof(kind));
+    fprintf(stderr, "[MALI] fragment job: tiles %ux%u pixels, flags %x, box %08x %08x, "
+            "origin offset y %u", kind[0], kind[1], kind[2], kind[3], kind[4], kind[5]);
+    for (unsigned k = 0; k < 3; k++) {
+        const uint32_t *w = &kind[6 + k * 6];
+
+        if (w[0]) {
+            fprintf(stderr, "; write-back %u type %u format %u downsample %u "
+                    "layout %u pitch %u flags %x", k, w[0], w[1], w[2], w[3], w[4], w[5]);
+        }
+    }
+    fprintf(stderr, "\n");
+}
+
+/* Host diagnosis, with MALI_STATS=1: the fragment executor's load, every
+ * five seconds in which it ran. Under the big lock, on the thread that ran
+ * the job. */
+static void mali_pp_stats(int64_t ns)
+{
+    static int64_t since, spent, waited;
+    static uint32_t jobs, fragments, waits;
+    static int on = -1;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+    if (on < 0) {
+        on = getenv("MALI_STATS") != NULL;
+        since = now;
+        fragments = tcc897x_utgard.fragments;
+    }
+    jobs++;
+    spent += ns;
+    if (on && now - since >= 5 * NANOSECONDS_PER_SECOND) {
+        fprintf(stderr, "[MALI] %.1f s: %u fragment jobs, %u fragments, %.0f ms "
+                "in the executor on %u threads, %u waits for a job (%.0f ms)\n",
+                (now - since) / 1e9, jobs,
+                tcc897x_utgard.fragments - fragments, spent / 1e6,
+                MAX(tcc897x_mali_threads, 1), mali_jobs.waits - waits,
+                (mali_jobs.wait_ns - waited) / 1e6);
+        since = now;
+        spent = 0;
+        jobs = 0;
+        fragments = tcc897x_utgard.fragments;
+        waits = mali_jobs.waits;
+        waited = mali_jobs.wait_ns;
+    }
+}
+
+/* One job, from its copy of the registers. Not under the big lock unless
+ * MALI_ASYNC=0. */
+static void mali_job_run(unsigned core)
+{
+    MaliJob *j = &mali_jobs.job[core];
+    bool only_new = getenv("MALI_CAPTURE_NEW");
+
+    if (core == 0) {
+        uint64_t seen = tcc897x_utgard.gp_seen;
+
+        if (!only_new) {
+            mali_capture(0, j->dte, j->regs, 7);
+        }
+        utgard_gp_job(&tcc897x_utgard, j->dte, j->regs, j->start);
+        if (only_new && tcc897x_utgard.gp_seen != seen) {
+            mali_capture(0, j->dte, j->regs, 7);
+        }
+    } else {
+        int64_t t;
+
+        if (!only_new) {
+            mali_capture(core, j->dte, j->regs, ARRAY_SIZE(j->regs));
+        }
+        t = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+        utgard_pp_job(&tcc897x_utgard, j->dte, j->regs);
+        j->ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME) - t;
+        mali_pp_describe(j->regs);
+    }
+    mali_report();
+}
+
+/* The VS and PLBU end-of-list interrupt bits sit at the START_VS and
+ * START_PLBU command bit positions. */
+static void mali_job_done(unsigned core)
+{
+    if (core == 0) {
+        tcc897x_mali.gp_rawstat |= mali_jobs.job[0].start;
+    } else {
+        tcc897x_mali.pp_rawstat[core - 1] |= MALI_PP_END_OF_FRAME;
+        mali_pp_stats(mali_jobs.job[core].ns);
+    }
+    mali_jobs.busy &= ~(1u << core);
+    mali_irq_update();
+    qemu_cond_broadcast(&mali_jobs.done);
+}
+
+static void *mali_job_thread(void *opaque)
+{
+    bql_lock();
+    for (;;) {
+        unsigned core;
+
+        while (!mali_jobs.queued) {
+            qemu_cond_wait_bql(&mali_jobs.work);
+        }
+        core = mali_jobs.queue[0];
+        memmove(mali_jobs.queue, mali_jobs.queue + 1, --mali_jobs.queued);
+        bql_unlock();
+        mali_job_run(core);
+        bql_lock();
+        mali_job_done(core);
+    }
+    return NULL;
+}
+
+/* The core has no job: every write that starts one waits for that first. */
+static void mali_job_start(unsigned core, uint32_t start)
+{
+    MaliJob *j = &mali_jobs.job[core];
+
+    j->dte = tcc897x_mali.mmu_dte[core] & 0xfffff000u;
+    j->start = start;
+    if (core == 0) {
+        memcpy(j->regs, tcc897x_mali.gp_reg, 6 * 4);
+        j->regs[6] = start;
+    } else {
+        memcpy(j->regs, tcc897x_mali.pp_reg[core - 1], sizeof(j->regs));
+    }
+    mali_jobs.busy |= 1u << core;
+    if (mali_jobs.sync) {
+        mali_job_run(core);
+        mali_job_done(core);
+        return;
+    }
+    mali_jobs.queue[mali_jobs.queued++] = core;
+    qemu_cond_signal(&mali_jobs.work);
+}
+
+/* A stopped machine has no job in flight: nothing writes guest RAM behind a
+ * paused guest, and no job outlives the CPUs at exit. */
+static void mali_vm_state(void *opaque, bool running, RunState state)
+{
+    if (!running) {
+        mali_job_wait(7);
+    }
+}
+
+static void mali_jobs_init(void)
+{
+    const char *s = getenv("MALI_ASYNC");
+    QemuThread thread;
+
+    qemu_cond_init(&mali_jobs.work);
+    qemu_cond_init(&mali_jobs.done);
+    qemu_add_vm_change_state_handler(mali_vm_state, NULL);
+    mali_jobs.sync = s && !atoi(s);
+    if (!mali_jobs.sync) {
+        qemu_thread_create(&thread, "mali-jobs", mali_job_thread, NULL,
+                           QEMU_THREAD_DETACHED);
+    }
 }
 
 static void tcc897x_mali_reset(void *opaque)
 {
+    mali_job_wait(7);
     memset(&tcc897x_mali, 0, sizeof(tcc897x_mali));
+    memset(tcc897x_utgard.frames, 0, sizeof(tcc897x_utgard.frames));
+    mali_pp_reset(0);
+    mali_pp_reset(1);
+    mali_irq_update();
 }
 
-static uint64_t tcc897x_mali_read(void *opaque, hwaddr a, unsigned size)
+/*
+ * Debug aids, off unless their environment variable is set.
+ * ponytail: stderr diagnostics, delete once the GPU model no longer needs them.
+ *   MALI_TRACE=1  log every Mali register access (repeats folded).
+ *   TCC_WATCH=1   every 2 s log each core's halt/timer/GIC state, to see why
+ *                 a core stops taking interrupts.
+ */
+static void mali_trace(char rw, hwaddr a, uint32_t v)
+{
+    static int on = -1;
+    static hwaddr la;
+    static uint32_t lv;
+    static char lrw;
+    static unsigned rep;
+
+    if (on < 0) {
+        on = getenv("MALI_TRACE") != NULL;
+    }
+    if (!on) {
+        return;
+    }
+    if (rw == lrw && a == la && v == lv) {
+        rep++;
+        return;
+    }
+    if (rep) {
+        fprintf(stderr, "[MALI] ... x%u\n", rep + 1);
+    }
+    rep = 0;
+    lrw = rw;
+    la = a;
+    lv = v;
+    fprintf(stderr, "[MALI] %c %05x %08x t=%.3f\n", rw, (unsigned)a, v,
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9);
+}
+
+static GICState *tcc897x_gic;
+static QEMUTimer *tcc897x_watch_timer;
+
+static void tcc897x_watch(void *opaque)
+{
+    GICState *s = tcc897x_gic;
+    CPUState *cs;
+
+    CPU_FOREACH(cs) {
+        CPUARMState *env = &ARM_CPU(cs)->env;
+        ARMGenericTimer *vt = &env->cp15.c14_timer[GTIMER_VIRT];
+        int c = cs->cpu_index, m = 1 << c;
+        unsigned sgi = 0;
+
+        for (int i = 0; i < GIC_NR_SGIS; i++) {
+            sgi |= (s->sgi_pending[i][c] != 0) << i;
+        }
+        /* late: seconds since the virtual timer came due (negative = not yet) */
+        fprintf(stderr, "[WATCH] t=%.1f cpu%d halt=%d ireq=%x pc=%08x cpsr=%08x "
+                "vt ctl=%x late=%.3f | gic d=%x c=%x pmr=%x run=%x apr=%x "
+                "pend=%d ppi27 en%d pe%d ac%d lv%d sgi=%04x\n",
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, c, cs->halted,
+                cs->interrupt_request, env->regs[15], cpsr_read(env),
+                (unsigned)vt->ctl,
+                (int64_t)(gt_get_countervalue(env) - vt->cval) / 62.5e6,
+                s->ctlr, s->cpu_ctlr[c], s->priority_mask[c],
+                s->running_priority[c], s->apr[0][c], s->current_pending[c],
+                !!(s->irq_state[27].enabled & m), !!(s->irq_state[27].pending & m),
+                !!(s->irq_state[27].active & m), !!(s->irq_state[27].level & m),
+                sgi);
+    }
+    timer_mod(tcc897x_watch_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 2000);
+}
+
+static uint64_t mali_reg_read(hwaddr a)
 {
     if (a < 0x1000) {                       /* GP mgmt */
         switch (a) {
         case 0x6c: return MALI_GP_PRODUCT;  /* VERSION */
+        case 0x20: return 0;                /* CMD */
         case 0x24: return tcc897x_mali.gp_rawstat; /* INT_RAWSTAT */
-        case 0x68: return 0;                /* STATUS: idle */
+        case 0x2c: return tcc897x_mali.gp_mask;    /* INT_MASK */
+        case 0x30: return tcc897x_mali.gp_rawstat & tcc897x_mali.gp_mask; /* INT_STAT */
+        case 0x68: return tcc897x_mali.stopped & 1 ? 4 : 0; /* STATUS: BUS_STOPPED */
         }
-        return 0;
+        return a < 0x100 ? tcc897x_mali.gp_reg[a >> 2] : 0;
     }
     if (a >= 0x2000 && a < 0x3000) {        /* PMU */
         switch (a - 0x2000) {
@@ -538,31 +1020,62 @@ static uint64_t tcc897x_mali_read(void *opaque, hwaddr a, unsigned size)
     }
     if (a >= 0x8000 && a < 0xc000) {        /* PP0/PP1, mgmt regs at +0x1000 */
         unsigned pp = (a - 0x8000) >> 13;
-        switch ((a - 0x8000) & 0x1fff) {
-        case 0x1000: return MALI_PP_PRODUCT;            /* VERSION */
-        case 0x1008: return 0;                          /* STATUS: idle */
-        case 0x1020: return tcc897x_mali.pp_rawstat[pp]; /* INT_RAWSTAT */
+        hwaddr sub = (a - 0x8000) & 0x1fff;
+
+        if (sub < 0x400) {
+            return tcc897x_mali.pp_reg[pp][sub >> 2];
         }
-        return 0;
+        switch (sub) {
+        case 0x1000: return MALI_PP_PRODUCT;            /* VERSION */
+        case 0x1004: return tcc897x_mali.pp_reg[pp][0]; /* CURRENT_REND_LIST_ADDR */
+        case 0x1008:                                    /* STATUS: BUS_STOPPED */
+            return tcc897x_mali.stopped & (2u << pp) ? 1u << 4 : 0;
+        case 0x100c: return 0;                          /* CTRL_MGMT */
+        case 0x1020: return tcc897x_mali.pp_rawstat[pp]; /* INT_RAWSTAT */
+        case 0x1028: return tcc897x_mali.pp_mask[pp];   /* INT_MASK */
+        case 0x102c: return tcc897x_mali.pp_rawstat[pp] & tcc897x_mali.pp_mask[pp];
+        }
+        return sub >= 0x1000 && sub < 0x1100 ?
+               tcc897x_mali.pp_mgmt[pp][(sub - 0x1000) >> 2] : 0;
     }
     return 0;
 }
 
+static uint64_t tcc897x_mali_read(void *opaque, hwaddr a, unsigned size)
+{
+    uint64_t v = mali_reg_read(a);
+
+    mali_trace('R', a, v);
+    return v;
+}
+
 static void tcc897x_mali_write(void *opaque, hwaddr a, uint64_t v, unsigned size)
 {
+    mali_trace('W', a, v);
     if (a < 0x1000) {                       /* GP mgmt */
-        if (a <= 0x14) {                    /* VSCL/PLBUCL/PLBU_ALLOC frame regs */
-            tcc897x_mali.gp_frame[a >> 2] = v;
-        } else if (a == 0x20) {             /* CMD */
-            if (v & ((1u << 5) | (1u << 10)))       /* RESET / SOFT_RESET */
-                tcc897x_mali.gp_rawstat |= MALI_GP_RESET_DONE;
-            else if (v & ((1u << 0) | (1u << 1))) { /* START_VS / START_PLBU */
-                fprintf(stderr, "[MALI] GP job start (cmd=%08x)\n", (uint32_t)v);
-                mali_gp_capture();
+        if (a < 0x100) {
+            tcc897x_mali.gp_reg[a >> 2] = v;
+        }
+        if (a == 0x20) {                    /* CMD */
+            mali_job_wait(1);
+            /* A reset leaves RESET_COMPLETED as the only raw interrupt bit;
+             * the driver sets every bit first and then tests for exactly it. */
+            if (v & ((1u << 5) | (1u << 10))) {     /* RESET / SOFT_RESET */
+                tcc897x_mali.gp_rawstat = MALI_GP_RESET_DONE;
+                tcc897x_mali.stopped &= ~1u;
+            } else if (v & (1u << 9)) {     /* STOP_BUS */
+                tcc897x_mali.stopped |= 1;
+            } else if (v & 3) {             /* START_VS / START_PLBU */
+                mali_job_start(0, v & 3);
             }
+        } else if (a == 0x24) {             /* INT_RAWSTAT: a write sets bits */
+            tcc897x_mali.gp_rawstat |= v;
         } else if (a == 0x28) {             /* INT_CLEAR */
             tcc897x_mali.gp_rawstat &= ~(uint32_t)v;
+        } else if (a == 0x2c) {             /* INT_MASK */
+            tcc897x_mali.gp_mask = v;
         }
+        mali_irq_update();
         return;
     }
     if (a >= 0x2000 && a < 0x3000) {        /* PMU */
@@ -575,6 +1088,8 @@ static void tcc897x_mali_write(void *opaque, hwaddr a, uint64_t v, unsigned size
     }
     if (a >= 0x3000 && a < 0x6000) {        /* GP/PP0/PP1 MMU */
         unsigned i = (a - 0x3000) >> 12;
+
+        mali_job_wait(1u << i);
         switch (a & 0xfff) {
         case 0x00: tcc897x_mali.mmu_dte[i] = v; break;      /* DTE_ADDR */
         case 0x08:                                          /* COMMAND */
@@ -593,14 +1108,30 @@ static void tcc897x_mali_write(void *opaque, hwaddr a, uint64_t v, unsigned size
     if (a >= 0x8000 && a < 0xc000) {        /* PP0/PP1 */
         unsigned pp = (a - 0x8000) >> 13;
         hwaddr sub = (a - 0x8000) & 0x1fff;
+        if (sub < 0x400) {                  /* frame and write-back registers */
+            tcc897x_mali.pp_reg[pp][sub >> 2] = v;
+        } else if (sub >= 0x1000 && sub < 0x1100) {
+            tcc897x_mali.pp_mgmt[pp][(sub - 0x1000) >> 2] = v;
+        }
         if (sub == 0x100c) {                /* CTRL_MGMT */
-            if (v & ((1u << 5) | (1u << 7)))     /* FORCE_RESET / SOFT_RESET */
-                tcc897x_mali.pp_rawstat[pp] |= MALI_PP_RESET_DONE;
-            else if (v & (1u << 6))              /* START_RENDERING */
-                fprintf(stderr, "[MALI] PP%u job start\n", pp);
+            mali_job_wait(2u << pp);
+            if (v & ((1u << 5) | (1u << 7))) {   /* FORCE_RESET / SOFT_RESET */
+                mali_pp_reset(pp);
+                tcc897x_mali.pp_rawstat[pp] = MALI_PP_RESET_DONE;
+                tcc897x_mali.stopped &= ~(2u << pp);
+            } else if (v & 1) {                  /* STOP_BUS */
+                tcc897x_mali.stopped |= 2u << pp;
+            } else if (v & (1u << 6)) {          /* START_RENDERING */
+                mali_job_start(1 + pp, 0);
+            }
+        } else if (sub == 0x1020) {         /* INT_RAWSTAT: a write sets bits */
+            tcc897x_mali.pp_rawstat[pp] |= v;
         } else if (sub == 0x1024) {         /* INT_CLEAR */
             tcc897x_mali.pp_rawstat[pp] &= ~(uint32_t)v;
+        } else if (sub == 0x1028) {         /* INT_MASK */
+            tcc897x_mali.pp_mask[pp] = v;
         }
+        mali_irq_update();
         return;
     }
 }
@@ -652,12 +1183,11 @@ static void tcc897x_init(MachineState *machine)
     tcc897x_smp_cores = cpu_to_le32(n);
     rom_add_blob_fixed("tcc897x.smp-cores", &tcc897x_smp_cores, 4,
                        TCC897X_SRAM_BASE + 0x60);
-    /* Mali-400 MP2 GPU register shell at the bottom of the IO window; overlays
-     * the catch-all below so the mali-utgard driver identifies the GPU. */
+    /* Mali-400 MP2 GPU at the bottom of the IO window; overlays the catch-all
+     * below. */
     memory_region_init_io(mali, NULL, &tcc897x_mali_ops, NULL, "tcc897x.mali",
                           0x30000);
     memory_region_add_subregion(sysmem, TCC897X_IO_BASE, mali);
-    qemu_register_reset(tcc897x_mali_reset, NULL);
     /* Every unmodelled register reads 0; run with -d unimp to list them. */
     create_unimplemented_device("tcc897x-io", TCC897X_IO_BASE, TCC897X_IO_SIZE);
 
@@ -667,6 +1197,23 @@ static void tcc897x_init(MachineState *machine)
     sysbus_realize_and_unref(gicbus, &error_fatal);
     sysbus_mmio_map(gicbus, 0, TCC897X_GIC_DIST);
     sysbus_mmio_map(gicbus, 1, TCC897X_GIC_CPU);
+    /* SPIs from the stock tree's gpu@70000000 node (IRQGP, IRQPP0, IRQPP1). */
+    tcc897x_mali_gp_irq = qdev_get_gpio_in(gic, 25);
+    tcc897x_mali_pp_irq[0] = qdev_get_gpio_in(gic, 24);
+    tcc897x_mali_pp_irq[1] = qdev_get_gpio_in(gic, 35);
+    tcc897x_utgard.m.io = mali_ram_io;
+    tcc897x_ram = memory_region_get_ram_ptr(machine->ram);
+    tcc897x_ram_size = machine->ram_size;
+    mali_parallel_init();
+    mali_jobs_init();
+    qemu_register_reset(tcc897x_mali_reset, NULL);
+    if (getenv("TCC_WATCH")) {
+        tcc897x_gic = ARM_GIC_COMMON(gic);
+        tcc897x_watch_timer = timer_new_ms(QEMU_CLOCK_REALTIME, tcc897x_watch,
+                                           NULL);
+        timer_mod(tcc897x_watch_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 2000);
+    }
 
     for (unsigned i = 0; i < n; i++) {
         /* PPI numbers from the stock tree's "arm,armv7-timer" node. */
