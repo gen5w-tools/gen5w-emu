@@ -115,6 +115,7 @@ struct DmaJob {
     csr: u16,
 }
 
+#[derive(Clone)]
 pub struct Board {
     flash: Box<[u8]>,
     pub drivers: DriverLayout,
@@ -146,6 +147,17 @@ pub struct UartTx {
 }
 
 impl Board {
+    // Restore peripheral state without rewinding external inputs or SPI cells.
+    pub fn reset_from(&mut self, ready: &Self) {
+        let mut fresh = ready.clone();
+        fresh.spi_memory.retain_cells(&self.spi_memory);
+        fresh.switches = self.switches;
+        fresh.can.pending = std::mem::take(&mut self.can.pending);
+        fresh.can.replies = std::mem::take(&mut self.can.replies);
+        fresh.can.received = self.can.received;
+        *self = fresh;
+    }
+
     pub fn new(flash: Vec<u8>, adc: u16, nvm: nvm::Config) -> Self {
         let mut pins = [0; 256];
         pins[1] = 1;
@@ -983,6 +995,41 @@ mod tests {
         cpu_read(&mut board, 0x1a2, &mut marker);
         assert_eq!(marker, [1, 2]);
         assert!(board.spi_rx.is_empty());
+    }
+
+    #[test]
+    fn reset_preserves_external_state_and_discards_inflight_io() {
+        let mut live = board();
+        let ready = live.clone();
+        let frame = crate::can::Frame {
+            unit: 1,
+            id: 42,
+            extended: false,
+            data: "ab".into(),
+        };
+        live.can.pending.push_back(frame.clone());
+        live.can.replies.insert(frame.clone(), frame.clone());
+        live.can.received = 9;
+        live.switches = 1234;
+        for value in [0x55, 0xaa] {
+            live.spi_memory.transfer(&mut [6], true).unwrap();
+            live.spi_memory
+                .transfer(&mut [2, 0, 0, value], true)
+                .unwrap();
+            live.spi_memory.transfer(&mut [3, 0], false).unwrap();
+            live.spi_rx.push_back(1);
+            live.set_pin(66, 1);
+            live.reset_from(&ready);
+            assert!(live.spi_rx.is_empty());
+            assert_eq!(live.pins[66], 0);
+            let mut cell = [0];
+            cpu_read(&mut live, 0, &mut cell);
+            assert_eq!(cell, [value]);
+            assert_eq!(live.switches, 1234);
+            assert_eq!(live.can.received, 9);
+            assert_eq!(live.can.pending.front(), Some(&frame));
+            assert_eq!(live.can.replies.get(&frame), Some(&frame));
+        }
     }
 
     #[test]

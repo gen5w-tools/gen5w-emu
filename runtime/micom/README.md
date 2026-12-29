@@ -34,7 +34,12 @@ The supervisors launch the companion with `--uart-stdio` and wait for
 `uart-ready` before starting the R5 boot ROM. The companion's stdin and stdout
 carry raw MICOM UART1 bytes (LINFlex1, driver channel 1). QEMU connects the
 other ends to TCC803x UART2.
-QEMU appends binary levels to `ap-request.gpio` for MICOM input pin 66.
+QEMU appends one byte per event to `ap-request.gpio`. Bytes 0 and 1 drive
+GPA22 low and high on MICOM input pin 66. Byte 2 signals an AP reset before
+the next request. Use matching builds of QEMU and the companion. For an older
+level-only reader, pass
+`-global gen5w-tcc803x-micom-bsp-test.notify-reset=off` to QEMU. An older
+QEMU works with the new reader but provides no reset notifications.
 `vehicle-state.json` supplies live switch and CAN inputs. The run directory
 also contains `uartN-tx.bin` captures, `live.jsonl` events, and `result.json`.
 `uart1-tx.bin` is the binary SoC link; `uart2-tx.bin` is the separate-chip
@@ -50,6 +55,31 @@ interface, including PUSHR/POPR, FIFO clearing, status interrupts, and TCD-based
 eDMA. The firmware generates its own BSP and Android replies. Timing is
 instruction-derived and the process runs
 independently of QEMU's snapshots.
+
+## Rebooting Android
+
+After the initial cold start, a QEMU cold reset restores the firmware CPU,
+RAM and modeled peripherals to the point where UART1 became ready. The
+companion clears its UART queues and holds execution and virtual time until
+the next GPA22 high level. Without that request, it stays held until stopped.
+The firmware generates the BSP and Android startup responses. Snapshot loading
+only replays the GPIO level. It does not restore the external controller.
+
+The checkpoint models a fresh handshake. It does not run power-on initialization
+again or reload cached settings from SPI. Current SPI cells, switch levels, CAN
+inputs and reply rules survive. Event steps, vehicle scheduling and `--steps`
+continue across resets. Each reset emits a `micom-reset` event in `live.jsonl`.
+
+To check a private firmware-backed guest, let Android finish starting, reboot
+twice from Android in the same QEMU process, then stop the guest. Check the
+product, device and new Android boot ID after each reboot. From the repository
+root, verify the corresponding wire events, BSP identity and startup exchanges
+with the following command. Add `--restored` when starting from a running
+Android snapshot, which skips the initial boot handshake.
+
+```sh
+python3 tests/qemu/test_micom_reset.py /path/to/run/micom --reboots 2
+```
 
 ## External SPI NVM
 

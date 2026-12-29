@@ -127,6 +127,8 @@ fn io_count(count: isize) -> io::Result<usize> {
 }
 
 struct Output {
+    // Instructions retired before restoring the UART-ready checkpoint.
+    step_offset: u64,
     path: PathBuf,
     events: File,
     captures: [Option<File>; 8],
@@ -144,12 +146,17 @@ impl Output {
             path,
             events,
             captures: Default::default(),
+            step_offset: 0,
         })
+    }
+
+    fn steps(&self, vm: &Vm) -> u64 {
+        self.step_offset.saturating_add(vm.cpu.icount)
     }
 
     fn event(&mut self, vm: &Vm, kind: &str, mut fields: Value) -> Result<()> {
         fields["kind"] = kind.into();
-        fields["step"] = vm.cpu.icount.into();
+        fields["step"] = self.steps(vm).into();
         fields["pc"] = format!("{:#x}", vm.cpu.read_pc()).into();
         writeln!(self.events, "{fields}")?;
         Ok(())
@@ -225,27 +232,50 @@ fn initialize(vm: &mut Vm, board: Rc<RefCell<Board>>) -> Result<()> {
     Ok(())
 }
 
-fn poll_gpio(
-    output: &mut Output,
-    vm: &Vm,
-    file: &mut Option<File>,
-    board: &mut Board,
-) -> Result<()> {
+#[derive(Debug, PartialEq)]
+enum ApEvent {
+    Level(u8),
+    Reset,
+}
+
+// One byte per event. Preserve the order of resets and GPA22 edges.
+fn read_ap_event(source: &mut impl Read) -> Result<Option<ApEvent>> {
+    let mut byte = [0];
+    if source.read(&mut byte)? == 0 {
+        return Ok(None);
+    }
+    match byte[0] {
+        level @ 0..=1 => Ok(Some(ApEvent::Level(level))),
+        2 => Ok(Some(ApEvent::Reset)),
+        value => bail!("invalid AP event {value}"),
+    }
+}
+
+#[test]
+fn ap_reset_is_distinct_from_pin_transitions() {
+    let mut stream = &[1, 0, 2, 2, 1, 3][..];
+    for event in [
+        ApEvent::Level(1),
+        ApEvent::Level(0),
+        ApEvent::Reset,
+        ApEvent::Reset,
+        ApEvent::Level(1),
+    ] {
+        assert_eq!(read_ap_event(&mut stream).unwrap(), Some(event));
+    }
+    assert!(read_ap_event(&mut stream).is_err());
+    assert_eq!(read_ap_event(&mut stream).unwrap(), None);
+}
+
+fn poll_gpio(output: &Output, file: &mut Option<File>) -> Result<Option<ApEvent>> {
     if file.is_none() {
         match File::open(output.path.join("ap-request.gpio")) {
             Ok(source) => *file = Some(source),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err.into()),
         }
     }
-    let mut buffer = [0];
-    if file.as_mut().unwrap().read(&mut buffer)? == 1 {
-        let level = buffer[0];
-        ensure!(level <= 1, "invalid AP request GPIO level");
-        board.set_pin(66, level);
-        output.event(vm, "gpio-edge", json!({"pin": 66, "value": level}))?;
-    }
-    Ok(())
+    read_ap_event(file.as_mut().unwrap())
 }
 
 fn poll_vehicle(
@@ -338,6 +368,8 @@ fn run(
     } else {
         args.steps
     };
+    let mut checkpoint = None;
+    let mut reset_held = false;
     let mut next_service = 0;
     let mut switch_scheduled = true;
     let mut gpio_file = None;
@@ -349,7 +381,7 @@ fn run(
     let mut ready_at = None;
     let mut next_uart_probe = WARMUP;
     let mut uart_slot = None;
-    while vm.cpu.icount < end {
+    while output.steps(vm) < end {
         let now = vm.cpu.icount;
         if switch_scheduled && now >= 2_000_000 {
             board.borrow_mut().switches = WAKE_SWITCHES;
@@ -363,9 +395,9 @@ fn run(
             if now < WARMUP {
                 next_service = next_service.min(WARMUP);
             }
-            {
+            if !reset_held {
                 let mut board = board.borrow_mut();
-                profile.poll(now, &mut board.can.pending);
+                profile.poll(output.steps(vm), &mut board.can.pending);
                 board.can.poll();
                 for event in board.can.events() {
                     let (name, fields) = match event {
@@ -386,6 +418,8 @@ fn run(
                 uart_slot = board.borrow().uart1_slot(&mut vm.cpu)?;
                 if uart_slot.is_some() {
                     if args.uart_stdio {
+                        // Capture the running firmware before QEMU can request BSP.
+                        checkpoint = Some((vm.snapshot(), board.borrow().clone()));
                         link = Some(Link::open()?);
                         File::create_new(output.path.join("uart-ready"))?;
                     }
@@ -403,9 +437,43 @@ fn run(
                 if !link.poll().context("poll UART pipes")? {
                     break;
                 }
+                if reset_held {
+                    // Discard bytes still in the pipe from the previous session.
+                    link.rx.clear();
+                }
                 if Instant::now() >= gpio_poll {
-                    poll_gpio(output, vm, &mut gpio_file, &mut board.borrow_mut())?;
                     gpio_poll = Instant::now() + Duration::from_millis(1);
+                    match poll_gpio(output, &mut gpio_file)? {
+                        Some(ApEvent::Level(level)) => {
+                            if reset_held && level == 1 {
+                                reset_held = false;
+                                ready_at = Some(Instant::now());
+                            }
+                            board.borrow_mut().set_pin(66, level);
+                            output.event(vm, "gpio-edge", json!({"pin": 66, "value": level}))?;
+                        }
+                        Some(ApEvent::Reset) => {
+                            let (cpu, peripherals) =
+                                checkpoint.as_ref().context("missing UART checkpoint")?;
+                            vm.restore(cpu);
+                            board.borrow_mut().reset_from(peripherals);
+                            output.step_offset += now - vm.cpu.icount;
+                            // Hold at UART readiness until the AP requests BSP.
+                            // Running ahead can miss the loader's first read.
+                            reset_held = true;
+                            next_service = vm.cpu.icount;
+                            link.tx.clear();
+                            link.rx.clear();
+                            output.event(vm, "micom-reset", json!({}))?;
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
+                if reset_held {
+                    next_service = now;
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
                 }
                 let bytes = Board::uart_receive(&mut vm.cpu, slot, &mut link.rx)?;
                 if !bytes.is_empty() {
@@ -498,7 +566,7 @@ fn main() -> Result<()> {
         &stopping,
     );
     let summary = json!({
-        "engine": "icicle", "flash_sha256": flash_hash, "steps": vm.cpu.icount,
+        "engine": "icicle", "flash_sha256": flash_hash, "steps": output.steps(&vm),
         "pc": format!("{:#x}", vm.cpu.read_pc()),
         "uart1_open": board.borrow().uart1_slot(&mut vm.cpu).ok().flatten().is_some(),
         "can_received": board.borrow().can.received,
