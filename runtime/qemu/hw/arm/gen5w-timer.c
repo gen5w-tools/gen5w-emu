@@ -25,6 +25,7 @@ struct Gen5WTimer {
     QEMUTimer *periodic_event;
     uint32_t load, periodic_mask, periodic_pending;
     uint32_t en, cmp[2], count, pending, mask, pclk, smu_reset;
+    uint32_t count_hi; /* Keep the original low-word migration slot. */
     int64_t epoch;
     bool micom, full_clock;
     DeviceState *full_ccu;
@@ -34,7 +35,8 @@ struct Gen5WTimer {
 
     /* Derived counter state. Writers hold the BQL and publish together. */
     QemuSeqLock counter_seq;
-    uint32_t read_count, read_rate, read_period, read_irq_status;
+    uint64_t read_count;
+    uint32_t read_rate, read_period, read_irq_status;
     int64_t read_epoch;
     uint64_t read_deadline;
 };
@@ -54,18 +56,40 @@ static uint32_t timer_rate(Gen5WTimer *s)
     return source / ((s->pclk & 0xfff) + 1);
 }
 
-static uint32_t counter(Gen5WTimer *s)
+static uint32_t period(Gen5WTimer *s)
 {
-    if (!(s->en & (1U << 24)) || !s->smu_reset) {
-        return s->count;
+    uint32_t load = s->en & 0xffffff;
+    return s->micom ? load + 1 : load;
+}
+
+static uint64_t counter(Gen5WTimer *s)
+{
+    uint64_t count = ((uint64_t)s->count_hi << 32) | s->count;
+    uint32_t divider = period(s);
+    if ((s->en & (1U << 24)) && s->smu_reset) {
+        count += muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->epoch,
+                          timer_rate(s), NANOSECONDS_PER_SECOND);
     }
-    return s->count + muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->epoch,
-                              timer_rate(s), NANOSECONDS_PER_SECOND);
+    /*
+     * The stock R5 guest under Windows QEMU polls MCNT (timer + 0x14)
+     * with an unsigned comparison until about 500,000. A separate trace
+     * captured prescaler 0x7fff (/32768): wrapping raw ticks at 32 bits
+     * capped MCNT at 131071. Model the 32-bit wrap after division instead.
+     * TCC805x Part 2, ch. 5, Fig. 5.4 is supporting evidence only;
+     * neither source verifies LOAD semantics or physical TCC803x behavior.
+     */
+    return divider ? count % ((uint64_t)divider << 32) : (uint32_t)count;
+}
+
+static void set_counter(Gen5WTimer *s, uint64_t count)
+{
+    s->count = count;
+    s->count_hi = count >> 32;
 }
 
 static void sync_counter(Gen5WTimer *s)
 {
-    s->count = counter(s);
+    set_counter(s, counter(s));
     s->epoch = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
 
@@ -73,12 +97,6 @@ static void update_irq(Gen5WTimer *s)
 {
     qemu_set_irq(s->irq, (s->pending & s->mask) != 0 ||
                  (s->periodic_pending && s->periodic_mask));
-}
-
-static uint32_t period(Gen5WTimer *s)
-{
-    uint32_t load = s->en & 0xffffff;
-    return s->micom ? load + 1 : load;
 }
 
 static uint32_t timer_irq_status(const Gen5WTimer *s)
@@ -94,7 +112,7 @@ static void publish_counter(Gen5WTimer *s)
     deadline = MIN(deadline, timer_expire_time_ns(s->periodic_event));
 
     seqlock_write_begin(&s->counter_seq);
-    qatomic_set(&s->read_count, s->count);
+    qatomic_set(&s->read_count, ((uint64_t)s->count_hi << 32) | s->count);
     qatomic_set(&s->read_rate, (s->en & (1U << 24)) && s->smu_reset ?
                               timer_rate(s) : 0);
     qatomic_set(&s->read_period, period(s));
@@ -124,8 +142,8 @@ static int64_t timer_poll_deadline(void *opaque, hwaddr addr, uint32_t threshold
     uint32_t rate = timer_rate(s);
     uint64_t target = (uint64_t)threshold * MAX(period(s), 1);
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    uint32_t count = counter(s);
-    if (!rate || target > UINT32_MAX || target <= (uint64_t)count + 1) {
+    uint64_t count = counter(s);
+    if (!rate || target > UINT32_MAX || target <= count + 1) {
         return 0;
     }
 
@@ -148,7 +166,7 @@ static bool timer_try_read_u32(void *opaque, hwaddr addr, uint32_t *value)
         return false;
     }
     unsigned seq = seqlock_read_begin(&s->counter_seq);
-    uint32_t count = qatomic_read(&s->read_count);
+    uint64_t count = qatomic_read(&s->read_count);
     uint32_t rate = qatomic_read(&s->read_rate);
     uint32_t divider = qatomic_read(&s->read_period);
     uint32_t irq_status = qatomic_read(&s->read_irq_status);
@@ -306,7 +324,7 @@ static MemTxResult timer_read(void *opaque, hwaddr addr, uint64_t *value,
     case 8: *value = s->cmp[0]; break;
     case 12: *value = s->cmp[1]; break;
     case 16: *value = period(s) ? counter(s) % period(s) : 0; break;
-    case 20: *value = period(s) ? counter(s) / period(s) : counter(s); break;
+    case 20: *value = (uint32_t)(period(s) ? counter(s) / period(s) : counter(s)); break;
     case 24: *value = timer_irq_status(s); break;
     default: *value = 0; return unsupported(addr, false);
     }
@@ -332,7 +350,8 @@ static MemTxResult timer_write(void *opaque, hwaddr addr, uint64_t value,
         schedule(s);
         break;
     case 4:
-        s->load = s->count = value;
+        s->load = value;
+        set_counter(s, (uint64_t)s->load * (period(s) ? period(s) : 1));
         s->epoch = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         schedule(s);
         break;
@@ -369,7 +388,7 @@ static MemTxResult timer_write(void *opaque, hwaddr addr, uint64_t value,
 
 static void clear_timer(Gen5WTimer *s)
 {
-    s->en = s->count = s->pending = s->mask = 0;
+    s->en = s->count = s->count_hi = s->pending = s->mask = 0;
     s->load = s->periodic_mask = s->periodic_pending = 0;
     s->cmp[0] = s->cmp[1] = 0;
     s->epoch = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -462,6 +481,9 @@ static void gen5w_timer_reset(DeviceState *dev)
 static int timer_post_load(void *opaque, int version_id)
 {
     Gen5WTimer *s = opaque;
+    if (version_id < 3) {
+        s->count_hi = 0;
+    }
     if (s->periodic_pending) {
         timer_del(s->periodic_event);
     }
@@ -470,7 +492,7 @@ static int timer_post_load(void *opaque, int version_id)
 }
 
 static const VMStateDescription vmstate_timer = {
-    .name = TYPE_GEN5W_TIMER, .version_id = 2, .minimum_version_id = 2,
+    .name = TYPE_GEN5W_TIMER, .version_id = 3, .minimum_version_id = 2,
     .post_load = timer_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(en, Gen5WTimer), VMSTATE_UINT32_ARRAY(cmp, Gen5WTimer, 2),
@@ -482,6 +504,7 @@ static const VMStateDescription vmstate_timer = {
         VMSTATE_UINT32(periodic_mask, Gen5WTimer),
         VMSTATE_UINT32(periodic_pending, Gen5WTimer),
         VMSTATE_TIMER_PTR(periodic_event, Gen5WTimer),
+        VMSTATE_UINT32_V(count_hi, Gen5WTimer, 3),
         VMSTATE_END_OF_LIST()
     }
 };
