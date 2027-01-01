@@ -22,7 +22,7 @@ impl Timer {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Pit([Timer; 8]);
 
 impl Pit {
@@ -81,6 +81,7 @@ enum I2cPeer {
     Amplifier(usize),
 }
 
+#[derive(Clone)]
 pub struct I2c {
     regs: [u8; 6],
     memory: [u8; 256],
@@ -217,6 +218,7 @@ impl I2c {
     }
 }
 
+#[derive(Clone)]
 pub struct SpiMemory {
     bytes: Box<[u8]>,
     command: Option<u8>,
@@ -237,6 +239,10 @@ impl SpiMemory {
             status: 0,
             sleeping: false,
         }
+    }
+
+    pub fn retain_cells(&mut self, live: &Self) {
+        self.bytes.copy_from_slice(&live.bytes);
     }
 
     /// Next cell address the current (possibly multi-call) frame will touch.
@@ -289,6 +295,7 @@ impl SpiMemory {
     }
 }
 
+#[derive(Clone)]
 pub struct SpiPeer {
     bytes: [u8; 256],
     selector: u8,

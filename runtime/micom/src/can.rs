@@ -44,6 +44,7 @@ fn mailbox(offset: usize) -> Option<usize> {
         .then(|| (offset - MAILBOX_START) / 16)
 }
 
+#[derive(Clone)]
 struct Controller {
     regs: [u8; 0x1000],
     locked: u64,
@@ -204,13 +205,14 @@ impl Controller {
     }
 }
 
+#[derive(Clone)]
 pub enum Event {
     Transmit(Frame),
     Receive(Frame, usize),
     ReplyDropped(Frame),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Can {
     controllers: [Controller; 6],
     pub pending: VecDeque<Frame>,

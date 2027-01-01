@@ -31,6 +31,8 @@ struct Gen5WMicom {
     uint8_t country_code;
     uint8_t engine_type;
     bool request;
+    bool notify_reset;
+    bool cold_started; /* Local to this connection, never migrated. */
     Gen5WMicomWelcomeParser welcome_parser;
     uint8_t startup_position;
 };
@@ -62,12 +64,13 @@ static void micom_tick(void *opaque)
         timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 87000);
     }
 }
-static void micom_send_level(Gen5WMicom *s, bool level)
-{
-    const uint8_t wire = level;
+/* Keep reset ordered with GPA22 levels on the same AP request stream. */
+enum { MICOM_AP_RESET = 2 };
 
+static void micom_send_event(Gen5WMicom *s, uint8_t wire)
+{
     if (qemu_chr_fe_write_all(&s->request_chr, &wire, 1) != 1) {
-        error_report("MICOM: could not forward GPA22 level %d", level);
+        error_report("MICOM: could not forward AP event %u", wire);
     }
 }
 
@@ -76,7 +79,7 @@ static void micom_request(void *opaque, int line, int level)
     Gen5WMicom *s = opaque;
     if (qemu_chr_fe_get_driver(&s->request_chr)) {
         if (s->request != !!level) {
-            micom_send_level(s, level);
+            micom_send_event(s, !!level);
         }
         s->request = !!level;
         return;
@@ -90,9 +93,10 @@ static void micom_request(void *opaque, int line, int level)
     }
     s->request = !!level;
 }
-static void micom_reset(DeviceState *dev)
+static void micom_reset(Object *obj, ResetType type)
 {
-    Gen5WMicom *s = GEN5W_MICOM(dev);
+    Gen5WMicom *s = GEN5W_MICOM(obj);
+
     timer_del(s->timer);
     timer_del(s->uart_timer);
     s->uart_tx_size = 0;
@@ -102,6 +106,15 @@ static void micom_reset(DeviceState *dev)
     s->startup_position = 0;
     gen5w_micom_welcome_parser_reset(&s->welcome_parser);
     micom_request(s, 0, 0);
+
+    /* The companion is already fresh on power-up. A snapshot load only
+     * replays the saved pin level in micom_post_load(). */
+    if (type == RESET_TYPE_COLD && qemu_chr_fe_get_driver(&s->request_chr)) {
+        if (s->cold_started && s->notify_reset) {
+            micom_send_event(s, MICOM_AP_RESET);
+        }
+        s->cold_started = true;
+    }
 }
 static int micom_post_load(void *opaque, int version_id)
 {
@@ -109,7 +122,7 @@ static int micom_post_load(void *opaque, int version_id)
 
     if (qemu_chr_fe_get_driver(&s->request_chr)) {
         timer_del(s->timer);
-        micom_send_level(s, s->request);
+        micom_send_event(s, s->request);
     }
     return 0;
 }
@@ -254,6 +267,7 @@ static void micom_finalize(Object *obj)
  * the explicit BSP test profile; this does not emulate runtime MICOM firmware.
  * vehicle-code=128 preserves the original vendor LOCAL_TEST identity. */
 static const Property micom_properties[] = {
+    DEFINE_PROP_BOOL("notify-reset", Gen5WMicom, notify_reset, true),
     DEFINE_PROP_CHR("gpio-chardev", Gen5WMicom, request_chr),
     DEFINE_PROP_UINT8("vehicle-code", Gen5WMicom, vehicle_code, 0xbd),
     DEFINE_PROP_UINT8("country-code", Gen5WMicom, country_code, 0x06),
@@ -262,7 +276,9 @@ static const Property micom_properties[] = {
 static void micom_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
-    device_class_set_legacy_reset(dc, micom_reset);
+    ResettableClass *rc = RESETTABLE_CLASS(oc);
+
+    rc->phases.hold = micom_reset;
     dc->vmsd = &micom_vmstate;
     device_class_set_props(dc, micom_properties);
 }
