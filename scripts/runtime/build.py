@@ -31,6 +31,7 @@ from apply_uart_tx_fifo import apply as apply_uart_tx_fifo
 from apply_dwc2_gadget import apply as apply_dwc2_gadget
 from apply_coreaudio_input import apply as apply_coreaudio_input
 from apply_folder_usb import apply as apply_folder_usb
+from compile_vulkan_shaders import GENERATED_SHADER_FILES, prepare_vulkan
 
 REPO = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -52,7 +53,7 @@ if shutil.disk_usage(root).free < 8 * 1024**3:
     raise RuntimeError('8 GiB reserve required')
 owned = REPO / 'runtime/qemu/hw/arm/gen5w-tcc803x.c'
 for source in sorted(owned.parent.glob('gen5w-*')):
-    if source.is_file():
+    if source.name not in GENERATED_SHADER_FILES and source.is_file():
         shutil.copyfile(source, src / 'hw/arm' / source.name)
 r5_meson = src / 'hw/arm/meson.build'
 for name in ('gen5w-cipher.c', 'gen5w-ddi-config.c', 'gen5w-audio.c', 'gen5w-io-protect.c'):
@@ -279,6 +280,7 @@ gpsb_line = "arm_ss.add(when: 'CONFIG_GEN5W_TCC803X', if_true: files('gen5w-gpsb
 if gpsb_line not in meson.read_text():
     with meson.open('a') as f:
         f.write(gpsb_line)
+prepare_vulkan(meson, args.cc)
 kconfig = src / 'hw/arm/Kconfig'
 if 'config GEN5W_TCC803X\n' not in kconfig.read_text():
     with kconfig.open('a') as f:
@@ -388,7 +390,8 @@ def _redact_path(value: str) -> str:
 
 redacted_argv = [_redact_path(item) for item in argv]
 manifest = {'owned_sources_sha256': {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-                                        for p in (REPO/'runtime/qemu').rglob('gen5w-*') if p.is_file()},
+                                    for p in (REPO/'runtime/qemu').rglob('gen5w-*')
+                                    if p.name not in GENERATED_SHADER_FILES and p.is_file()},
             'folder_usb_hook_sha256': hashlib.sha256((REPO/'scripts/runtime/apply_folder_usb.py').read_bytes()).hexdigest(),
             'coreaudio_input_hook_sha256': hashlib.sha256((REPO/'scripts/runtime/apply_coreaudio_input.py').read_bytes()).hexdigest(),
             'arm_wfe_events_hook_sha256': hashlib.sha256((REPO/'scripts/runtime/apply_arm_wfe_events.py').read_bytes()).hexdigest(),

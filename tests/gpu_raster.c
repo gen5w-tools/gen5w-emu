@@ -1,4 +1,7 @@
 /* Synthetic public-v7 descriptors and independently checked pixel coverage. */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -6,19 +9,27 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
+#ifdef GEN5W_VULKAN
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#include <gmodule.h>
+#endif
 #include "gen5w-gpu-exec.h"
 #define PA 0x1a0000000ULL
 #define VA 0x100000000ULL
 static uint8_t ram[0x30000];
 static GPUPipeline pipeline;
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
 static GPUMetal *metal;
 #define BENCH_PA (PA + 0x200000)
 #define BENCH_SIZE (1280 * 720 * 4)
 static uint8_t *bench_target;
 #endif
 static bool io(void *o, uint64_t pa, void *data, size_t n, bool w) {
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
     if (bench_target && pa >= BENCH_PA && pa - BENCH_PA <= BENCH_SIZE &&
         n <= BENCH_SIZE - (pa - BENCH_PA)) {
         uint8_t *p = bench_target + (pa - BENCH_PA);
@@ -30,7 +41,7 @@ static bool io(void *o, uint64_t pa, void *data, size_t n, bool w) {
     if(w) memcpy(ram+(pa-PA),data,n); else memcpy(data,ram+(pa-PA),n); return true;
 }
 static bool check(void *o, uint64_t pa, size_t n, bool w) {
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
     if (bench_target && pa >= BENCH_PA && pa - BENCH_PA <= BENCH_SIZE &&
         n <= BENCH_SIZE - (pa - BENCH_PA)) { return true; }
 #endif
@@ -42,7 +53,7 @@ static GPUExec context(void)
 {
     return (GPUExec){
         .pipeline = &pipeline, .io = io, .check = check, .tt = PA,
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
         .metal = metal,
 #endif
     };
@@ -164,6 +175,40 @@ static uint32_t point_tiler(GPUExec *e, uint64_t destination, bool wide) {
     uint64_t head=VA+0x200;return gpu_execute(e,&head,0);
 }
 
+static void tiler_context_validation(void)
+{
+    const uint32_t scheduling = (1u << 16) | (1u << 12) | 1u;
+    for (unsigned pattern = 0; pattern <= 4; pattern++) {
+        fixture();
+        gpu_put32(at(VA + 0x4008), scheduling | (pattern << 13));
+        gpu_put32(at(VA + 0x403c), 1u << 16); /* Weight7 */
+        gpu_put32(at(VA + 0x4080), 1);        /* State.Word0 */
+        GPUExec e = context();
+        assert(point_tiler(&e, VA + 0x3000, false) == 1);
+        assert(tiler(&e) == 1);
+        assert(fragment(&e) == 1);
+        /* The point's store changes the triangle's output from red to blue. */
+        assert(gpu_u32(at(VA + 0x8000)) == 0xffff0000);
+    }
+
+    const struct { unsigned offset; uint32_t bits; } invalid[] = {
+        {8, 5u << 13}, {8, 6u << 13}, {8, 7u << 13}, {8, 1u << 17},
+        {16, 1}, {20, 1}, {32, 1}, {60, 1}, {64, 1}, {124, 1},
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        fixture();
+        gpu_put32(at(VA + 0x4000 + invalid[i].offset), invalid[i].bits);
+        GPUExec e = context();
+        assert(point_tiler(&e, VA + 0x3000, false) == 0x40);
+        assert(tiler(&e) == 0x40);
+        assert(fragment(&e) == 0x40);
+        assert(gpu_u64(at(VA + 0x3000)) == 0x3c00000000003c00ULL);
+        for (unsigned j = 0; j < 0x10000; j++) {
+            assert(at(VA + 0x8000)[j] == 0xa5);
+        }
+    }
+}
+
 static void texture_fixture(bool tiled, bool linear_filter) {
     fixture();
     uint8_t *draw=at(VA)+128,*state=at(VA+0x1000);
@@ -259,8 +304,8 @@ static void pre_frame_fetch(void)
     uint32_t rectangle[34] = {0};
     assert(gpu_pre_frame(&e, fb, 1, (uint8_t *)rectangle, 2, 0, 2, 16, 17, NULL));
     assert(rectangle[32] == 0xffaabbcc && rectangle[33] == 0);
-#ifdef GEN5W_GPU_METAL
-    /* The same position-fetch program reloads a strip through Metal. */
+#ifdef GEN5W_GPU_ACCEL
+    /* The same position-fetch program reloads an accelerated strip. */
     gpu_put32(at(VA + 0x5804), 63 | 31 << 16);
     gpu_put32(at(VA + 0x5808), 0x2688);
     gpu_put32(at(VA + 0x581c), 63 | 31 << 16);
@@ -332,7 +377,7 @@ static void pre_frame_coverage(unsigned mode)
     }
 }
 
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
 static void fragment_half_arithmetic(void)
 {
     uint8_t *code = at(VA + 0x2000), *uniform = at(VA + 0x3000);
@@ -372,6 +417,7 @@ static void perspective_quad(unsigned width, unsigned height)
     memcpy(at(VA + 0x5000), positions, sizeof(positions));
 }
 
+#ifdef GEN5W_GPU_METAL
 static void render_coverage_contract(void)
 {
     const GPUMetalRender draw = {.width = 8, .height = 8, .color = 0xff6633dd};
@@ -416,8 +462,9 @@ static void render_cache_contract(void)
                                          0x4202, 128, count_lowering, &calls));
     assert(calls == 2);
 }
+#endif
 
-static void metal_composite(void)
+static void accelerated_composite(void)
 {
     uint8_t expected[sizeof(ram)];
     for (unsigned scene = 0; scene < 17; scene++) {
@@ -537,8 +584,11 @@ static void metal_composite(void)
                 }
                 size_t end = target + 272 * 32;
                 assert(!memcmp(ram + end, expected + end, sizeof(ram) - end));
-                bool native = scene <= 3 || scene == 5 || scene >= 13;
-                if (native) { assert(e.metal_render_pixels && e.metal_render_pixels == e.raster_pixels); }
+#ifdef GEN5W_GPU_METAL
+                if (scene <= 3 || scene == 5 || scene >= 13) {
+                    assert(e.metal_render_pixels && e.metal_render_pixels == e.raster_pixels);
+                }
+#endif
                 assert(e.fault_status == reference.fault_status && e.fault_va == reference.fault_va);
                 assert(e.bytes_written == reference.bytes_written && e.raster_pixels == reference.raster_pixels);
                 assert(e.shader_tuples == reference.shader_tuples);
@@ -546,7 +596,7 @@ static void metal_composite(void)
                     assert(e.metal_pixels == 0);
                 } else {
                     if (!e.metal_pixels || e.metal_pixels != e.raster_pixels) {
-                        fprintf(stderr, "scene %u rendered %u of %u pixels on Metal\n",
+                        fprintf(stderr, "scene %u accelerated %u of %u pixels\n",
                                 scene, e.metal_pixels, e.raster_pixels);
                         abort();
                     }
@@ -614,7 +664,7 @@ static void shader_benchmark_fixture(bool perspective, int trial)
     }
     gpu_put32(blend + 4, 0xf0503503);
     gpu_put32(blend + 8, 0x1a);
-    /* Reuse the decoded program and Metal pipeline across uniform changes. */
+    /* Reuse the decoded program and host pipeline across uniform changes. */
     gpu_put32(at(VA + 0x3008), trial & 1 ? 0x30003400 : 0x2c003200);
     memset(bench_target, 0xa5, BENCH_SIZE);
 }
@@ -625,11 +675,32 @@ static int compare_time(const void *a, const void *b)
     return (left > right) - (left < right);
 }
 
+static uint64_t monotonic_ns(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER freq, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (uint64_t)(now.QuadPart / freq.QuadPart) * 1000000000 +
+           (uint64_t)(now.QuadPart % freq.QuadPart) * 1000000000 / freq.QuadPart;
+#elif defined(__APPLE__)
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    struct timespec now;
+    assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+#endif
+}
+
 static void shader_benchmark(bool perspective)
 {
     enum { TRIALS = 7 };
     double times[2][TRIALS];
     unsigned peak = 0;
+    const char *backend = "GPU";
+#ifdef GEN5W_VULKAN
+    if (perspective) { backend = "Vulkan (CPU fallback)"; }
+#endif
     bench_target = malloc(BENCH_SIZE);
     uint8_t *reference = malloc(BENCH_SIZE);
     assert(bench_target && reference);
@@ -640,16 +711,22 @@ static void shader_benchmark(bool perspective)
             assert(tiler(&e) == 1);
             e = context();
             if (!accelerated) { e.metal = NULL; }
-            uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            uint64_t start = monotonic_ns();
             assert(fragment(&e) == 1);
-            uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+            uint64_t elapsed = monotonic_ns() - start;
             assert(e.raster_pixels == 1280 * 720);
-            assert(e.metal_pixels == (accelerated ? e.raster_pixels : 0));
             if (accelerated) {
+#ifdef GEN5W_GPU_METAL
+                assert(e.metal_pixels == e.raster_pixels);
                 assert(e.metal_render_pixels == e.raster_pixels);
+#else
+                /* Large perspective draws deliberately fall back on Vulkan. */
+                assert(e.metal_pixels == (perspective ? 0 : e.raster_pixels));
+#endif
                 unsigned error = compare_rgba(reference, bench_target, BENCH_SIZE, 3);
                 if (peak < error) { peak = error; }
             } else {
+                assert(e.metal_pixels == 0);
                 memcpy(reference, bench_target, BENCH_SIZE);
             }
             if (trial >= 0) { times[accelerated][trial] = elapsed / 1e6; }
@@ -660,17 +737,107 @@ static void shader_benchmark(bool perspective)
     }
     double cpu = times[0][TRIALS / 2], gpu = times[1][TRIALS / 2];
     printf("1280x720 %s, bilinear + FP16 ALU + blend, max RGBA8 error %u: "
-           "CPU %.2f ms, Metal render %.2f ms (%.2fx), median of %u warmed fragment jobs\n",
-           perspective ? "32-triangle perspective mesh" : "UI composite", peak, cpu, gpu, cpu / gpu, TRIALS);
+           "CPU %.2f ms, %s %.2f ms (%.2fx), median of %u warmed fragment jobs\n",
+           perspective ? "32-triangle perspective mesh" : "UI composite",
+           peak, cpu, backend, gpu, cpu / gpu, TRIALS);
     free(reference);
     free(bench_target);
     bench_target = NULL;
 }
 #endif
 
+#ifdef GEN5W_VULKAN
+/* Distinguish an incapable host from a backend that failed to initialize. */
+static bool vulkan_compute_device(PFN_vkGetInstanceProcAddr get_proc, VkInstance instance)
+{
+#define LOAD_VK(name) \
+    PFN_##name name = (PFN_##name)get_proc(instance, #name); \
+    assert(name)
+    LOAD_VK(vkEnumeratePhysicalDevices);
+    LOAD_VK(vkGetPhysicalDeviceProperties);
+    LOAD_VK(vkGetPhysicalDeviceFeatures2);
+    LOAD_VK(vkGetPhysicalDeviceQueueFamilyProperties);
+#undef LOAD_VK
+    uint32_t count;
+    assert(vkEnumeratePhysicalDevices(instance, &count, NULL) == VK_SUCCESS);
+    if (!count) { return false; }
+    g_autofree VkPhysicalDevice *devices = g_new(VkPhysicalDevice, count);
+    assert(vkEnumeratePhysicalDevices(instance, &count, devices) == VK_SUCCESS);
+    for (uint32_t i = 0; i < count; i++) {
+        VkPhysicalDeviceProperties properties;
+        vkGetPhysicalDeviceProperties(devices[i], &properties);
+        if (properties.apiVersion < VK_API_VERSION_1_1) { continue; }
+        VkPhysicalDeviceScalarBlockLayoutFeatures scalar = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES,
+        };
+        VkPhysicalDeviceFeatures2 features = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &scalar,
+        };
+        vkGetPhysicalDeviceFeatures2(devices[i], &features);
+        if (!scalar.scalarBlockLayout || !features.features.shaderInt64) { continue; }
+
+        uint32_t families;
+        vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &families, NULL);
+        g_autofree VkQueueFamilyProperties *queues = g_new(VkQueueFamilyProperties, families);
+        vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &families, queues);
+        for (uint32_t j = 0; j < families; j++) {
+            if (queues[j].queueCount && (queues[j].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool vulkan_available(void)
+{
+#ifdef _WIN32
+    const char *loader = "vulkan-1.dll";
+#else
+    const char *loader = "libvulkan.so.1";
+#endif
+    GModule *module = g_module_open(loader, G_MODULE_BIND_LOCAL);
+    if (!module) { return false; }
+    gpointer symbol;
+    assert(g_module_symbol(module, "vkGetInstanceProcAddr", &symbol) && symbol);
+    PFN_vkGetInstanceProcAddr get_proc = (PFN_vkGetInstanceProcAddr)symbol;
+    PFN_vkEnumerateInstanceVersion get_version =
+        (PFN_vkEnumerateInstanceVersion)get_proc(NULL, "vkEnumerateInstanceVersion");
+    uint32_t version = VK_API_VERSION_1_0;
+    bool available = false;
+    if (get_version) { assert(get_version(&version) == VK_SUCCESS); }
+    if (version >= VK_API_VERSION_1_1) {
+        PFN_vkCreateInstance create = (PFN_vkCreateInstance)get_proc(NULL, "vkCreateInstance");
+        assert(create);
+        VkApplicationInfo app = {
+            .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            .apiVersion = MIN(version, VK_API_VERSION_1_2),
+        };
+        VkInstanceCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
+        };
+        VkInstance instance;
+        VkResult result = create(&info, NULL, &instance);
+        if (result != VK_ERROR_INCOMPATIBLE_DRIVER) {
+            assert(result == VK_SUCCESS);
+            PFN_vkDestroyInstance destroy =
+                (PFN_vkDestroyInstance)get_proc(instance, "vkDestroyInstance");
+            assert(destroy);
+            available = vulkan_compute_device(get_proc, instance);
+            destroy(instance, NULL);
+        }
+    }
+    g_module_close(module);
+    return available;
+}
+#endif
+
 int main(int argc, char **argv) {
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
     metal = gpu_metal_create();
+#ifdef GEN5W_VULKAN
+    if (!metal && !vulkan_available()) { return 77; }
+#endif
     assert(metal);
     if (argc == 2 && !strcmp(argv[1], "--benchmark")) {
         shader_benchmark(false);
@@ -678,10 +845,13 @@ int main(int argc, char **argv) {
         gpu_metal_destroy(metal);
         return 0;
     }
+#ifdef GEN5W_GPU_METAL
     render_coverage_contract();
     render_cache_contract();
-    metal_composite();
 #endif
+    accelerated_composite();
+#endif
+    tiler_context_validation();
     pre_frame_fetch();
     pre_frame_coverage(1);
     pre_frame_coverage(2);
@@ -989,6 +1159,23 @@ int main(int argc, char **argv) {
         uint16_t h=bi_float_to_half(bi_uint(f));words[0]=words[1]=h|(uint32_t)h<<16;
         assert(gpu_export_half(words,&color) && color==c*0x01010101u);
     }
+    /* Every FP16 encoding in every lane agrees with the original F32 export,
+     * including ties, subnormals, signed zero and nonfinite rejection. */
+    for (unsigned h = 0; h < 65536; h++) {
+        for (unsigned lane = 0; lane < 4; lane++) {
+            uint32_t halves[2] = {0x3c003c00, 0x3c003c00};
+            uint32_t floats[4] = {0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000};
+            unsigned shift = (lane & 1) * 16;
+            halves[lane / 2] = (halves[lane / 2] & ~(65535u << shift)) | h << shift;
+            floats[lane] = bi_half_to_float(h);
+            uint32_t expected = 0x12345678, actual = expected;
+            bool valid = gpu_export_color(floats, 1, &expected);
+            assert(gpu_export_half(halves, &actual) == valid);
+            assert(actual == expected);
+            actual = 0x12345678;
+            assert(gpu_export_color(halves, 0, &actual) == valid && actual == expected);
+        }
+    }
     /* A third NOP clause forces the generic evaluator: same colored pixels. */
     texture_fixture(false,false);
     memmove(at(VA+0x2010),at(VA+0x2000),32);
@@ -1163,7 +1350,7 @@ int main(int argc, char **argv) {
     fixture();e=context();assert(tiler(&e)==1);put64(ram+0x3000+9*8,0x10100000ULL|0x443);
     e=context();assert(fragment(&e)==0x43 && e.bytes_written==4 && e.fault_status);
     for(unsigned i=0;i<0x10000;i++)assert(at(VA+0x8000)[i]==0xa5);
-    /* Unknown opcode, texture input, nonfinite positions, unsupported depth,
+    /* Unknown opcode, texture input, nonfinite positions, a partial sample mask,
      * CRC and wrong frame identity must never claim successful rendering. */
     fixture();gpu_put32(at(VA+0x2004),0xffffffff);e=context();assert(tiler(&e)==1);e=context();assert(fragment(&e)==0x40 && !gpu_pipeline_pending(&pipeline));
     /* Unused resource pointers are not texture reads when count is zero. */
@@ -1171,7 +1358,8 @@ int main(int argc, char **argv) {
     e=context();assert(fragment(&e)==1);linear_expected(0,0,64,32);
     fixture();gpu_put32(at(VA+0x1008),0x10001);e=context();assert(tiler(&e)==0x40);
     fixture();gpu_put32(at(VA+0x5000),0x7fc00000);e=context();assert(tiler(&e)==0x40);
-    fixture();gpu_put32(at(VA+0x1020),0x0f00ffff);e=context();assert(tiler(&e)==0x40);
+    fixture();gpu_put32(at(VA+0x1020),0x0700fffe);e=context();
+    assert(tiler(&e)==0x40 && !gpu_pipeline_pending(&pipeline));
     fixture();e=context();assert(tiler(&e)==1);put64(at(VA+0x128),(VA+0x6000)|3);
     e=context();assert(fragment(&e)==0x40 && e.bytes_written==4);
     fixture();e=context();assert(tiler(&e)==1);put64(at(VA+0x6038),VA+0x4040);
@@ -1289,7 +1477,7 @@ int main(int argc, char **argv) {
     e=context();assert(fragment(&e)==1 && !gpu_pipeline_pending(&pipeline));
     linear_expected(0,0,64,32);
     puts("PASS: real triangle pixels, coverage/scissor, U-interleaving, submission lifetime, bounded rejection and physical preflight");
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
     gpu_metal_destroy(metal);
 #endif
     return 0;

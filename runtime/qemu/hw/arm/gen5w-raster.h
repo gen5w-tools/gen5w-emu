@@ -355,23 +355,41 @@ static bool gpu_fragment_program(GPUExec *e, const GPUDraw *d, GPUFragmentProgra
     return false;
 }
 
+static bool gpu_export_half(const uint32_t words[2], uint32_t *color)
+{
+    uint32_t rgba = 0;
+    for (unsigned ch = 0; ch < 4; ch++) {
+        unsigned h = (words[ch / 2] >> ((ch & 1) * 16)) & 65535;
+        unsigned exponent = (h >> 10) & 31, value = 0;
+        if (exponent == 31) { return false; }
+        if (!(h & 0x8000)) {
+            if (h >= 0x3c00) {
+                value = 255;
+            } else {
+                unsigned scaled = ((h & 1023) | (exponent ? 1024 : 0)) * 255;
+                unsigned shift = exponent ? 25 - exponent : 24;
+                /* Half * 255 is exact in F32; round that same binary rational to even. */
+                value = (scaled + (1u << (shift - 1)) - 1 +
+                         ((scaled >> shift) & 1)) >> shift;
+            }
+        }
+        rgba |= value << (ch * 8);
+    }
+    *color = rgba; return true;
+}
+
 static bool gpu_export_color(const uint32_t *words, unsigned format, uint32_t *color)
 {
+    if (!format) { return gpu_export_half(words, color); }
     if (format > 1) { return false; }
     uint32_t rgba = 0;
     for (unsigned ch = 0; ch < 4; ch++) {
-        float v = format ? bi_float(words[ch]) :
-                  bi_float(bi_half_to_float(words[ch / 2] >> ((ch & 1) * 16)));
+        float v = bi_float(words[ch]);
         if (!isfinite(v)) { return false; }
         if (v < 0) { v = 0; } if (v > 1) { v = 1; }
         rgba |= (uint32_t)bi_round_even(v * 255.0f) << (ch * 8);
     }
     *color = rgba; return true;
-}
-
-static bool gpu_export_half(const uint32_t words[2], uint32_t *color)
-{
-    return gpu_export_color(words, 0, color);
 }
 
 #include "gen5w-blend.h"
@@ -568,6 +586,25 @@ static int64_t gpu_edge(const GPUTriangle *t, unsigned a, unsigned b,
            (int64_t)(t->y[b] - t->y[a]) * (x - t->x[a]);
 }
 
+static bool gpu_tiler_context_valid(const uint8_t *ctx)
+{
+    uint32_t flags = gpu_u32(ctx + 8);
+    /* Mesa v7 Tiler Context word 2: hierarchy, pattern, update-cost.
+     * Accept only named patterns; the framebuffer still renders one sample. */
+    if ((flags & ~0x1ffffu) || ((flags >> 13) & 7) > 4 ||
+        gpu_u64(ctx + 16)) {
+        return false;
+    }
+    /* Each weight occupies bits 16–31; words 16–31 are entirely reserved. */
+    for (unsigned word = 8; word < 16; word++) {
+        if (gpu_u32(ctx + word * 4) & 0xffffu) { return false; }
+    }
+    for (unsigned word = 16; word < 32; word += 2) {
+        if (gpu_u64(ctx + word * 4)) { return false; }
+    }
+    return true;
+}
+
 /* Single-sample, fixed-size one-pixel points used for ordered shader stores.
  * No pixel/varying/texture inputs: the program is independently validated and
  * runs only when the point covers a sample. Resource counts alone are not reads. */
@@ -603,8 +640,8 @@ static uint32_t gpu_point_tiler(GPUExec *e, const uint8_t *job)
         gpu_u32(state + 32) != 65535 || gpu_u32(state + 36) ||
         gpu_u32(state + 40) || gpu_u32(state + 44) ||
         (preload & ~((127u << 15) | (1u << 13) | (1u << 7))) ||
-        gpu_u32(state + 52) || gpu_u64(state + 56) ||
-        (gpu_u32(ctx + 8) & ~0x11fffu)) { return 0x40; }
+        gpu_u32(state + 52) || gpu_u64(state + 56)) { return 0x40; }
+    if (!gpu_tiler_context_valid(ctx)) { e->unsupported_detail = "tiler-ctx-flags"; return 0x40; }
     e->unsupported_stage = "point-shader-program";
     BIProgram *program = calloc(1, sizeof(*program));
     if (!program) { return 0x40; }
@@ -648,6 +685,13 @@ static uint32_t gpu_tiler(GPUExec *e, uint64_t head)
     unsigned index_size = index_type >= 1 && index_type <= 3 ? 1u << (index_type - 1) : 0;
     uint64_t context = gpu_u64(job + 72);
     e->unsupported_stage = "tiler-draw-configuration";
+    e->debug_fma = primitive;
+    e->debug_add = gpu_u32(draw);
+    e->debug_header = gpu_u32(job + 36);
+    e->debug_attr_count = vertices;
+    e->debug_attr_vertex = count;
+    e->debug_attr_index = index_type;
+    e->debug_attr_format = mode;
     if (!(job[16] & 1) || !context || (context & 63) ||
         gpu_u32(job + 36) != 0x28000000 || !vertices || vertices > 4096 ||
         (mode != 8 && mode != 10 && mode != 12) ||
@@ -658,9 +702,16 @@ static uint32_t gpu_tiler(GPUExec *e, uint64_t head)
         (!index_type && (gpu_u32(job + 44) ||
                         gpu_u32(job + 52) != vertices - 1 || gpu_u64(job + 56))) ||
         (gpu_u32(draw) & ~0x7e3u) || (gpu_u32(draw) & 3) != 3 ||
-        gpu_u32(draw + 4) || gpu_u64(draw + 8) ||
+        gpu_u64(draw + 8) ||
         gpu_u64(draw + 104) || gpu_u64(draw + 120) ||
-        count < 3 || (mode == 8 && count % 3)) { return 0x40; }
+        count < 3 || (mode == 8 && count % 3)) {
+        e->unsupported_detail = "tiler-draw-fields";
+        e->debug_pc = gpu_u64(job + 56);
+        e->debug_clause = gpu_u32(draw + 4);
+        e->debug_tuple = gpu_u32(job + 44);
+        e->debug_attr_instance = gpu_u32(draw + 8);
+        return 0x40;
+    }
     if (!gpu_memory(e, context, ctx, sizeof(ctx), false) ||
         !gpu_memory(e, gpu_u64(draw + 56), state, sizeof(state), false) ||
         !gpu_memory(e, gpu_u64(draw + 56) + 64, blend, sizeof(blend), false) ||
@@ -672,9 +723,12 @@ static uint32_t gpu_tiler(GPUExec *e, uint64_t head)
      * This reference backend always evaluates the checked blend equation. */
     uint32_t properties = gpu_u32(state + 16);
     e->unsupported_stage = "tiler-renderer-state";
+    if (!gpu_tiler_context_valid(ctx)) {
+        e->unsupported_detail = "tiler-ctx-flags";
+        return 0x40;
+    }
     if ((properties & ~0xc9f83bffu) || ((properties >> 8) & 3) != 2 ||
         (((properties >> 12) & 3) != 0 && ((properties >> 12) & 3) != 2) ||
-        (gpu_u32(ctx + 8) & ~0x11fffu) ||
         gpu_u32(state + 20) || gpu_u32(state + 24) || gpu_u32(state + 28) ||
         (gpu_u32(state + 32) & ~0x30d0ffffu) != (7u << 24) ||
         (gpu_u32(state + 32) & 65535) != 65535 ||
@@ -1142,7 +1196,7 @@ static inline float gpu_interpolate_varying(double a, double b, double c,
     return (float)((a * values[0] + b * values[1] + c * values[2]) / sum);
 }
 
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
 #include "gen5w-raster-metal.h"
 #endif
 
@@ -1174,7 +1228,7 @@ static bool gpu_pre_frame(GPUExec *e, const uint8_t *fb, unsigned index,
     if ((resources != 0 && resources != 0x10001) ||
         (properties & ~0xc9f83bffu) || ((properties >> 8) & 3) != 2 ||
         gpu_u32(d.state + 20) || gpu_u32(d.state + 24) || gpu_u32(d.state + 28) ||
-        gpu_u32(d.state + 32) != 0x0700ffffu ||
+        (gpu_u32(d.state + 32) & 65535) != 65535 ||
         (gpu_u32(d.state + 36) & ~0xc400ffffu) ||
         gpu_u32(d.state + 52) || gpu_u64(d.state + 56) ||
         !gpu_blend_valid(d.blend)) { return false; }
@@ -1198,7 +1252,7 @@ static bool gpu_pre_frame(GPUExec *e, const uint8_t *fb, unsigned index,
     if (last_x > (max & 65535) + 1) { last_x = (max & 65535) + 1; }
     if (first_y < (min >> 16)) { first_y = min >> 16; }
     if (last_y > (max >> 16) + 1) { last_y = (max >> 16) + 1; }
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
     if (!texture.r16f &&
         gpu_metal_pre_frame(e, &d, program, &texture, image, width, first_x, first_y,
                             last_x, last_y, tiles)) {
@@ -1273,7 +1327,13 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
     uint8_t fb[128], rt[64], ext[64];
     uint64_t crc_base = 0; uint32_t crc_stride = 0;
     uint64_t tagged = gpu_u64(job + 40), base = tagged & ~63ULL;
-    if (!(job[16] & 1) || !(tagged & 1) || (tagged & 0x3c)) { return 0x40; }
+    if (!(job[16] & 1) || !(tagged & 1) || (tagged & 0x3c)) {
+        e->unsupported_stage = "fragment-job-header";
+        e->unsupported_detail = "fragment-tagged-pointer";
+        e->debug_header = tagged;
+        e->debug_fma = job[16];
+        return 0x40;
+    }
     if (!gpu_memory(e, base, fb, sizeof(fb), false)) { return 0x42; }
     uint64_t context = gpu_u64(fb + 56);
     if (!context) { return gpu_clear_fragment(e, job); }
@@ -1306,7 +1366,7 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
     shader.io = gpu_store_read; shader.check = gpu_store_check; shader.opaque = &overlay;
     shader.shader_tuples = 0;
     shader.raster_pixels = 0;
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
     shader.metal_pixels = 0;
 #endif
     /* The shader copy inherits the entry stage. Propagate its stage at done
@@ -1477,7 +1537,8 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
     }
     image = malloc(image_size);
     if (!image) { goto done; }
-    for (size_t i = 0; i < image_size; i += 4) { gpu_put32(image + i, gpu_u32(rt + 48)); }
+    uint32_t clear = gpu_u32(rt + 48);
+    for (size_t i = 0; i < image_size; i += 4) { *(uint32_t *)(void *)(image + i) = clear; }
     for (unsigned i = 0; i < 2; i++) {
         unsigned mode = (frame_modes >> (i * 3)) & 7;
         if (mode && !gpu_pre_frame(&shader, fb, i, image, width, first_x,
@@ -1504,8 +1565,13 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
             continue;
         }
         e->unsupported_stage = "fragment-program";
-        free(program); free(texture.pixels); memset(&texture, 0, sizeof(texture));
-        free(texture2.pixels); memset(&texture2, 0, sizeof(texture2));
+        free(program);
+        {
+            uint8_t *keep = texture.pixels, *keep2 = texture2.pixels;
+            size_t cap = texture.pixels_cap, cap2 = texture2.pixels_cap;
+            texture = (GPUTexture){ .pixels = keep, .pixels_cap = cap };
+            texture2 = (GPUTexture){ .pixels = keep2, .pixels_cap = cap2 };
+        }
         program = calloc(1, sizeof(*program));
         if (!program || (gpu_u32(d->state + 48) & (1u << 11)) ||
             !gpu_fragment_program(&shader, d, program) || program->has_texel_fetch) {
@@ -1539,7 +1605,7 @@ static uint32_t gpu_fragment(GPUExec *e, const uint8_t *job)
         bool opaque = (gpu_u32(d->blend + 8) & 3) == 1;
         uint32_t stencil_control = gpu_u32(d->state + 36);
         bool stencil_test = stencil_control & (1u << 16);
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
         uint32_t pixels;
         if (!stencil_test && !d->scalar_preload_first && !d->scalar_preload &&
             !texture.r16f && !texture2.r16f &&
@@ -1767,7 +1833,7 @@ done:
     if (framebuffer_locked) { e->framebuffer_write(e->opaque, false); }
     e->shader_tuples += shader.shader_tuples;
     e->raster_pixels += shader.raster_pixels;
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
     e->metal_pixels += shader.metal_pixels;
 #endif
     if (shader.fault_status) {

@@ -23,7 +23,7 @@
 #include "system/dma.h"
 #include "system/address-spaces.h"
 #include "gen5w-display.h"
-#if defined(__APPLE__) && defined(__aarch64__)
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(GEN5W_VULKAN)
 #define GEN5W_GPU_METAL
 #endif
 #include "gen5w-gpu-exec.h"
@@ -173,7 +173,7 @@ struct Gen5WGPUIdentity {
     GPUJob jobs[JS_SLOTS];
     unsigned fifo[JS_SLOTS], queued;
     bool debug_hold;
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
     GPUMetal *metal;
 #endif
     QemuThread worker;
@@ -597,7 +597,7 @@ static void gpu_publish_result(Gen5WGPUIdentity *s, unsigned slot)
                   slot, result, head, exec->bytes_written,
                   exec->fault_status, exec->fault_va, exec->vertex_invocations, exec->shader_tuples,
                   exec->tiler_triangles, exec->raster_pixels);
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
     if (exec->metal_pixels || exec->metal_clears) {
         qemu_log_mask(LOG_UNIMP,
                       "gen5w-gpu-metal: slot=%u pixels=%u render-pixels=%u clears=%u\n",
@@ -607,8 +607,16 @@ static void gpu_publish_result(Gen5WGPUIdentity *s, unsigned slot)
     if (result == 0x40) {
         qemu_log_mask(LOG_GUEST_ERROR, "gen5w-gpu-exec: unsupported job or "
                       "descriptor configuration; reported JOB_CONFIG_FAULT "
-                      "(backend limitation; stage=%s)\n",
-                      exec->unsupported_stage ? exec->unsupported_stage : "unclassified");
+                      "(backend limitation; stage=%s detail=%s pc=0x%" PRIx64
+                      " header=0x%" PRIx64 " clause=%u tuple=%u fma=0x%08x add=0x%08x"
+                      " attr=%u/%u vtx=%u inst=%u fmt=0x%x type=%u)\n",
+                      exec->unsupported_stage ? exec->unsupported_stage : "unclassified",
+                      exec->unsupported_detail ? exec->unsupported_detail : "none",
+                      exec->debug_pc, exec->debug_header, exec->debug_clause,
+                      exec->debug_tuple, exec->debug_fma, exec->debug_add,
+                      exec->debug_attr_index, exec->debug_attr_count,
+                      exec->debug_attr_vertex, exec->debug_attr_instance,
+                      exec->debug_attr_format, exec->debug_attr_type);
     }
     if (exec->fault_status) {
         qemu_log_mask(LOG_GUEST_ERROR, "gen5w-gpu-exec: slot=%u MMU fault status=0x%x va=0x%" PRIx64 " result=0x%x\n",
@@ -721,7 +729,7 @@ static void gpu_start(Gen5WGPUIdentity *s, unsigned slot)
     *job = (GPUJob){
         .exec = {
             .pipeline = &s->pipeline,
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
             .metal = s->metal,
 #endif
             .io = gpu_physical_io,
@@ -1368,7 +1376,7 @@ static void identity_realize(DeviceState *dev, Error **errp)
     s->mmu_bh = qemu_bh_new(gpu_mmu_interrupt, s);
     s->vm_change = qemu_add_vm_change_state_handler(gpu_vm_change, s);
     s->worker_stop = false;
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
     if (g_strcmp0(g_getenv("GEN5W_GPU_METAL"), "0")) {
         s->metal = gpu_metal_create();
     }
@@ -1387,7 +1395,7 @@ static void identity_unrealize(DeviceState *dev)
         qemu_cond_signal(&s->worker_wake);
     }
     qemu_thread_join(&s->worker);
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
     gpu_metal_destroy(s->metal);
     s->metal = NULL;
 #endif

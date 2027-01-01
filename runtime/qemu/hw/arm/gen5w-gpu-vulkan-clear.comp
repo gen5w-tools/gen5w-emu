@@ -1,0 +1,14 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "gen5w-gpu-vulkan-common.glsl"
+
+layout(local_size_x = 64) in;
+layout(scalar, binding = 0) buffer Row { uint row[]; };
+layout(scalar, binding = 1) uniform Color { uint color; uint count; };
+
+void main()
+{
+    if (gl_GlobalInvocationID.x < count) {
+        row[gl_GlobalInvocationID.x] = color;
+    }
+}

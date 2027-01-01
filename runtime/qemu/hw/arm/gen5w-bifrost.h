@@ -291,7 +291,9 @@ typedef enum BIOp {
     BI_UNSUPPORTED, BI_HADD, BI_HFMA, BI_NOP, BI_MOV, BI_FMA, BI_FADD, BI_FMAX, BI_FRCP,
     BI_CSEL, BI_LD_ATTR, BI_LEA_ATTR, BI_ST_CVT, BI_MKVEC, BI_SHADDXL, BI_STORE,
     BI_LDEXP,
-    BI_S16_TO_S32
+    BI_S16_TO_S32,
+    BI_V2F32_TO_V2F16,
+    BI_HFMAX
 } BIOp;
 typedef struct BIStore {
     uint64_t va, pa[2];
@@ -369,6 +371,11 @@ static BIOp bi_opcode(uint32_t b, bool fma)
         }
         if ((b & 0x600000) == 0x400000 && !(b & (3u << 13)) &&
             (b & 7) != 2 && ((b >> 3) & 7) != 2) { return BI_HFMA; }
+        if ((b & 0x7fffc0) == 0x6e8000 &&
+            (b & 7) != 2 && ((b >> 3) & 7) != 2) {
+            /* V2F32_TO_V2F16, default rounding and no modifiers. */
+            return BI_V2F32_TO_V2F16;
+        }
         if ((b & 0x7ffff8) == 0x701968) { return BI_MOV; }
         if ((b & 0x7fffe8) == 0x700cc0 && (b & 7) != 2) { return BI_S16_TO_S32; }
         if ((b & 0x7fff00) == 0x70f000 && (b & 7) != 2 && ((b >> 3) & 7) != 2) { return BI_MKVEC; }
@@ -393,17 +400,27 @@ static BIOp bi_opcode(uint32_t b, bool fma)
         if ((b & 0xfffe0) == 0x66000 && (b & 7) != 3) { return BI_FRCP; }
         if ((b & 0xfffc0) == 0x74c00) { return BI_LDEXP; }
         if ((b & 0xf0600) == 0 && !(b & (3u << 13))) { return BI_FMAX; }
+        if ((b & 0xf8000) == 0x80000 && ((b >> 13) & 3) == 0) {
+            /* FMAX.v2f16, NaN-suppress. */
+            return BI_HFMAX;
+        }
         if ((b & 0xf0000) == 0x20000 && !(b & ((3u << 9) | (3u << 13)))) {
             return BI_FADD;
         }
-        if ((b & 0xf0400) == 0x40000 && ((b >> 13) & 7) == 1) {
+        if ((b & 0xf0400) == 0x40000 && ((b >> 13) & 7) <= 1) {
+            /* LD_ATTR_IMM with f16 or f32 register format. */
             return BI_LD_ATTR;
         }
-        if ((b & 0xfc400) == 0xc0000 && ((b >> 11) & 7) == 1) {
+        if ((b & 0xfc400) == 0xc0000 && ((b >> 11) & 7) <= 1) {
+            /* LEA_ATTR_IMM with f16 or f32 register format. */
             return BI_LEA_ATTR;
         }
         if ((b & 0xff800) == 0xc9800 && ((b >> 6) & 7) != 3) {
             return BI_ST_CVT;
+        }
+        if ((b & 0xfe000) == 0x76000 && !(b & 0x1fc0)) {
+            /* V2F32_TO_V2F16 with no abs/neg/clamp/round modifiers. */
+            return BI_V2F32_TO_V2F16;
         }
     }
     return BI_UNSUPPORTED;
@@ -476,6 +493,24 @@ static bool bi_alu(BIOp op, uint32_t b, bool fma, BIValue s[4],
     if (op == BI_LDEXP) {
         if (!s[0].valid || !s[1].valid) { return false; }
         *out = bi_float_result(ldexpf(bi_float(s[0].u), (int32_t)s[1].u), 0, header);
+        return true;
+    }
+    if (op == BI_V2F32_TO_V2F16) {
+        if (!s[0].valid || !s[1].valid) { return false; }
+        uint16_t lo = bi_float_to_half(s[0].u), hi = bi_float_to_half(s[1].u);
+        *out = bi_value(lo | (uint32_t)hi << 16);
+        return true;
+    }
+    if (op == BI_HFMAX) {
+        if (!s[0].valid || !s[1].valid) { return false; }
+        uint32_t packed = 0;
+        for (unsigned lane = 0; lane < 2; lane++) {
+            float x = bi_half_lane(s[0].u, (b >> 9) & 3, lane, b & 64, b & 128);
+            float y = bi_half_lane(s[1].u, (b >> 11) & 3, lane, b & 64, b & 256);
+            uint16_t half = bi_float_to_half(bi_uint(fmaxf(x, y)));
+            packed |= (uint32_t)half << (lane * 16);
+        }
+        *out = bi_value(packed);
         return true;
     }
     if (op == BI_HADD || op == BI_HFMA) {
@@ -584,6 +619,7 @@ static unsigned bi_format_size(uint32_t format)
         return (1 + (code - 167) / 8) * 4;
     }
     if (bi_format_is_half(code)) { return (1 + (code - 199) / 8) * 2; }
+    if (code == 204) { return 4; } /* RG16I: two signed 16-bit channels */
     if (code == 94) { return 16; } /* snap4: screen position */
     return 0;
 }
@@ -620,53 +656,116 @@ static bool bi_attribute(GPUExec *e, BIProgram *p, unsigned index,
 {
     uint8_t meta[8], buffer[16];
     unsigned count = gpu_u32(p->state + 12) >> (output ? 16 : 0) & 65535;
-    if (index >= count || instance) { return false; }
+    e->debug_attr_index = index;
+    e->debug_attr_vertex = vertex;
+    e->debug_attr_instance = instance;
+    e->debug_attr_count = count;
+    if (index >= count) { e->unsupported_detail = "attr-index"; return false; }
+    if (instance) { e->unsupported_detail = "attr-instance"; return false; }
     uint64_t metadata = gpu_u64(p->draw + (output ? 88 : 72));
     uint64_t buffers = gpu_u64(p->draw + (output ? 80 : 64));
     if (!metadata || !buffers ||
-        !gpu_memory(e, metadata + index * 8, meta, 8, false)) { return false; }
+        !gpu_memory(e, metadata + index * 8, meta, 8, false)) {
+        e->unsupported_detail = "attr-desc-missing";
+        return false;
+    }
     unsigned buffer_index = gpu_u32(meta) & 511;
-    if (!gpu_memory(e, buffers + buffer_index * 16, buffer, 16, false)) { return false; }
+    if (!gpu_memory(e, buffers + buffer_index * 16, buffer, 16, false)) {
+        e->unsupported_detail = "attr-buffer-missing";
+        return false;
+    }
     uint64_t encoded = gpu_u64(buffer), base = encoded & 0x00ffffffffffffc0ULL;
     uint32_t size = gpu_u32(buffer + 12), stride = gpu_u32(buffer + 8);
+    e->debug_attr_type = encoded & 0x3f;
     /* Plain 1D buffers use the linear vertex index. The upper divisor byte
      * belongs to the divisor/modulus types, not the address; stock varying
      * buffers may leave it nonzero even for type 1D. Instancing and other
      * addressing types remain unsupported above/below. */
-    if ((encoded & 0x3f) != 1) { return false; }
+    if ((encoded & 0x3f) != 1) { e->unsupported_detail = "attr-buffer-type"; return false; }
     int64_t offset = (int32_t)gpu_u32(meta + 4);
     uint64_t effective_vertex = vertex;
     if (gpu_u32(meta) & 512) { effective_vertex += gpu_u32(p->draw + 4); }
-    if (stride && effective_vertex > (INT64_MAX - INT32_MAX) / stride) { return false; }
+    if (stride && effective_vertex > (INT64_MAX - INT32_MAX) / stride) {
+        e->unsupported_detail = "attr-stride";
+        return false;
+    }
     int64_t byte_offset = (int64_t)(effective_vertex * stride) + offset;
     *format = gpu_u32(meta) >> 10;
+    e->debug_attr_format = *format;
     unsigned bytes = bi_format_size(*format);
-    if (!bytes || byte_offset < 0 || (uint64_t)byte_offset > size ||
-        bytes > size - (uint64_t)byte_offset) { return false; }
+    if (!bytes) { e->unsupported_detail = "attr-format"; return false; }
+    if (byte_offset < 0 || (uint64_t)byte_offset > size ||
+        bytes > size - (uint64_t)byte_offset) {
+        e->unsupported_detail = "attr-bounds";
+        return false;
+    }
     *address = base + byte_offset; *extent = bytes;
-    return *address < (1ULL << 33) && bytes <= (1ULL << 33) - *address;
+    if (*address >= (1ULL << 33) || bytes > (1ULL << 33) - *address) {
+        e->unsupported_detail = "attr-address";
+        return false;
+    }
+    return true;
+}
+
+static unsigned bi_ld_attr_registers(uint32_t add_bits)
+{
+    unsigned vec = 1 + ((add_bits >> 11) & 3);
+    unsigned regfmt = (add_bits >> 13) & 7;
+    return (regfmt == 0 || regfmt == 4 || regfmt == 5) ? (vec + 1) / 2 : vec;
 }
 
 static bool bi_load_attribute(GPUExec *e, BIProgram *p, unsigned index,
                               uint32_t vertex, uint32_t instance, BIValue *dest,
-                              unsigned components)
+                              unsigned vecsize, unsigned regfmt)
 {
     uint64_t address; uint32_t format; unsigned extent; uint8_t raw[16];
-    if (!bi_attribute(e, p, index, vertex, instance, false, &address, &format, &extent) ||
-        !gpu_memory(e, address, raw, extent, false)) { return false; }
-    unsigned code = (format >> 12) & 255;
-    if (code == 94) { return false; } /* position output format is not an input */
-    for (unsigned i = 0; i < components; i++) {
-        uint32_t u = i == 3 ? 0x3f800000 : 0;
-        if (bi_format_is_half(code)) {
-            if (i * 2 < extent) {
-                u = bi_half_to_float(raw[i * 2] | (uint16_t)raw[i * 2 + 1] << 8);
-            }
-        } else if (i * 4 < extent) { u = gpu_u32(raw + i * 4); }
-        if (i == 3 && (format & 16)) { u = 0x3f800000; }
-        dest[i] = bi_value(u);
+    float component[4] = {0, 0, 0, 1};
+    if (!bi_attribute(e, p, index, vertex, instance, false, &address, &format, &extent)) {
+        return false;
     }
-    return true;
+    if (!gpu_memory(e, address, raw, extent, false)) {
+        e->unsupported_detail = "attr-memory";
+        return false;
+    }
+    unsigned code = (format >> 12) & 255;
+    if (code == 94) {
+        e->unsupported_detail = "attr-position-format";
+        return false;
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        if (code == 204) {
+            if (i < 2) {
+                int16_t value = (int16_t)(raw[i * 2] | (uint16_t)raw[i * 2 + 1] << 8);
+                component[i] = (float)value;
+            }
+        } else if (bi_format_is_half(code)) {
+            if (i * 2 < extent) {
+                component[i] = bi_float(bi_half_to_float(raw[i * 2] |
+                                                         (uint16_t)raw[i * 2 + 1] << 8));
+            }
+        } else if (i * 4 < extent) {
+            component[i] = bi_float(gpu_u32(raw + i * 4));
+        }
+    }
+    if (format & 16) { component[3] = 1; }
+    if (regfmt == 1) {
+        for (unsigned i = 0; i < vecsize; i++) {
+            dest[i] = bi_value(bi_uint(component[i]));
+        }
+        return true;
+    }
+    if (regfmt == 0) {
+        unsigned regs = (vecsize + 1) / 2;
+        for (unsigned i = 0; i < regs; i++) {
+            uint16_t lo = bi_float_to_half(bi_uint(component[i * 2]));
+            uint16_t hi = i * 2 + 1 < vecsize ?
+                          bi_float_to_half(bi_uint(component[i * 2 + 1])) : 0;
+            dest[i] = bi_value(lo | (uint32_t)hi << 16);
+        }
+        return true;
+    }
+    e->unsupported_detail = "attr-register-format";
+    return false;
 }
 
 static float bi_round_even(float f)
@@ -682,15 +781,24 @@ static bool bi_store_converted(BIProgram *p, uint64_t address, uint32_t format,
     unsigned regfmt = format >> 24;
     format &= 0xffffff;
     unsigned extent = bi_format_size(format), code = (format >> 12) & 255;
-    if (regfmt != 1 || !extent || p->store_count == BI_MAX_STORES) { return false; }
+    if ((regfmt != 0 && regfmt != 1) || !extent || p->store_count == BI_MAX_STORES) {
+        return false;
+    }
     bool half_format = bi_format_is_half(code);
     unsigned n = extent / (half_format ? 2 : 4);
     if (components != n || (format & 4095)) { return false; }
     BIStore *s = &p->stores[p->store_count];
     s->va = address; s->size = extent;
     for (unsigned i = 0; i < n; i++) {
-        if (!source[i].valid) { return false; }
-        uint32_t u = source[i].u;
+        uint32_t u;
+        if (regfmt == 0) {
+            if (!source[i / 2].valid) { return false; }
+            uint16_t half = (i & 1) ? source[i / 2].u >> 16 : source[i / 2].u;
+            u = bi_half_to_float(half);
+        } else {
+            if (!source[i].valid) { return false; }
+            u = source[i].u;
+        }
         if (half_format) {
             uint16_t half = bi_float_to_half(u);
             s->data[i * 2] = half; s->data[i * 2 + 1] = half >> 8;
@@ -708,12 +816,33 @@ static bool bi_store_converted(BIProgram *p, uint64_t address, uint32_t format,
     return true;
 }
 
+static void bi_note_fail(GPUExec *e, const char *detail, uint64_t pc,
+                         const BIClause *c, unsigned clause, unsigned tuple)
+{
+    if (!e->unsupported_detail) { e->unsupported_detail = detail; }
+    e->debug_pc = pc;
+    e->debug_clause = clause;
+    e->debug_tuple = tuple;
+    if (c) {
+        e->debug_header = c->header;
+        if (tuple < c->count) {
+            e->debug_fma = c->instrs[tuple].fma_bits;
+            e->debug_add = c->instrs[tuple].add_bits;
+        }
+    }
+}
+
 static bool bi_run_vertex(GPUExec *e, BIProgram *p, uint32_t vertex)
 {
     BIValue regs[64] = {0}, t0 = {0}, t1 = {0};
     uint32_t preload = gpu_u32(p->state + 48);
     if (preload & (1u << 13)) { regs[61] = bi_value(vertex); }
     if (preload & (1u << 14)) { regs[62] = bi_value(0); }
+    if (preload & ((1u << 10) | (1u << 11))) {
+        uint64_t position = gpu_u64(p->draw + 16);
+        if (preload & (1u << 10)) { regs[58] = bi_value((uint32_t)position); }
+        if (preload & (1u << 11)) { regs[59] = bi_value((uint32_t)(position >> 32)); }
+    }
     for (unsigned ci = 0; ci < p->count; ci++) {
         const BIClause *c = &p->clauses[ci];
         unsigned staging = (c->header >> 18) & 63;
@@ -724,13 +853,19 @@ static bool bi_run_vertex(GPUExec *e, BIProgram *p, uint32_t vertex)
             BIRegs r, next;
             if (!bi_regs(t.reg_bits, i == 0, &r) ||
                 !bi_regs(c->instrs[(i + 1) % c->count].reg_bits,
-                         i + 1 == c->count, &next)) { return false; }
+                         i + 1 == c->count, &next)) {
+                bi_note_fail(e, "vertex-regs", 0, c, ci, i);
+                return false;
+            }
             BIValue fs[4], as[4], f = {0}, a = {0};
             for (unsigned j = 0; j < 4; j++) {
                 fs[j] = bi_source((t.fma_bits >> (j * 3)) & 7, &r, regs,
                                   t0, t1, f, c, p, true);
             }
-            if (!bi_alu(fop, t.fma_bits, true, fs, c->header, &f)) { return false; }
+            if (!bi_alu(fop, t.fma_bits, true, fs, c->header, &f)) {
+                bi_note_fail(e, "vertex-fma-alu", 0, c, ci, i);
+                return false;
+            }
             for (unsigned j = 0; j < 4; j++) {
                 as[j] = bi_source((t.add_bits >> (j * 3)) & 7, &r, regs,
                                   t0, t1, f, c, p, false);
@@ -739,43 +874,70 @@ static bool bi_run_vertex(GPUExec *e, BIProgram *p, uint32_t vertex)
                 if (!as[0].valid || !as[1].valid || pending_count) { return false; }
                 unsigned index = (t.add_bits >> 6) & 15;
                 if (aop == BI_LD_ATTR) {
-                    pending_count = 1 + ((t.add_bits >> 11) & 3);
+                    unsigned vecsize = 1 + ((t.add_bits >> 11) & 3);
+                    pending_count = bi_ld_attr_registers(t.add_bits);
                     if (staging + pending_count > 64 ||
                         !bi_load_attribute(e, p, index, as[0].u, as[1].u,
-                                           pending, pending_count)) { return false; }
+                                           pending, vecsize,
+                                           (t.add_bits >> 13) & 7)) {
+                        bi_note_fail(e, "vertex-ld-attr", 0, c, ci, i);
+                        return false;
+                    }
                 } else {
                     uint64_t address; uint32_t format; unsigned extent;
                     pending_count = 3;
                     if (staging > 61 ||
                         !bi_attribute(e, p, index, as[0].u, as[1].u, true,
-                                      &address, &format, &extent)) { return false; }
+                                      &address, &format, &extent)) {
+                        bi_note_fail(e, "vertex-lea-attr", 0, c, ci, i);
+                        return false;
+                    }
                     pending[0] = bi_value(address); pending[1] = bi_value(address >> 32);
-                    pending[2] = bi_value(format | (1u << 24));
+                    pending[2] = bi_value(format | (((t.add_bits >> 11) & 7) << 24));
                 }
             } else if (aop == BI_ST_CVT) {
                 unsigned components = 1 + ((t.add_bits >> 9) & 3);
+                unsigned src_regs = ((as[2].u >> 24) == 0) ? (components + 1) / 2 : components;
                 if (!as[0].valid || !as[1].valid || !as[2].valid ||
-                    staging + components > 64 ||
+                    staging + src_regs > 64 ||
                     !bi_store_converted(p, as[0].u | (uint64_t)as[1].u << 32,
-                                        as[2].u, regs + staging, components)) { return false; }
+                                        as[2].u, regs + staging, components)) {
+                    bi_note_fail(e, "vertex-st-cvt", 0, c, ci, i);
+                    return false;
+                }
             } else if (aop == BI_STORE) {
                 unsigned n = (t.add_bits & 0xffe00) == 0x61200 ? 4 : 2;
                 if (!as[0].valid || !as[1].valid || staging + n > 64 ||
-                    p->store_count == BI_MAX_STORES) { return false; }
+                    p->store_count == BI_MAX_STORES) {
+                    bi_note_fail(e, "vertex-store", 0, c, ci, i);
+                    return false;
+                }
                 BIStore *store = &p->stores[p->store_count++];
                 store->va = as[0].u | (uint64_t)as[1].u << 32; store->size = n * 4;
                 for (unsigned k = 0; k < n; k++) {
-                    if (!regs[staging + k].valid) { return false; }
+                    if (!regs[staging + k].valid) {
+                        bi_note_fail(e, "vertex-store-reg", 0, c, ci, i);
+                        return false;
+                    }
                     gpu_put32(store->data + k * 4, regs[staging + k].u);
                 }
-            } else if (!bi_alu(aop, t.add_bits, false, as, c->header, &a)) { return false; }
+            } else if (!bi_alu(aop, t.add_bits, false, as, c->header, &a)) {
+                bi_note_fail(e, "vertex-add-alu", 0, c, ci, i);
+                return false;
+            }
             if (next.op2 == 2) {
-                if (!f.valid) { return false; }
+                if (!f.valid) {
+                    bi_note_fail(e, "vertex-fma-writeback", 0, c, ci, i);
+                    return false;
+                }
                 regs[(c->instrs[(i + 1) % c->count].reg_bits >> 14) & 63] = f;
             }
             if (next.op3 == 2) {
                 BIValue value = next.fma3 ? f : a;
-                if (!value.valid) { return false; }
+                if (!value.valid) {
+                    bi_note_fail(e, "vertex-add-writeback", 0, c, ci, i);
+                    return false;
+                }
                 regs[(c->instrs[(i + 1) % c->count].reg_bits >> 8) & 63] = value;
             }
             t0 = f; t1 = a;
@@ -791,28 +953,50 @@ static bool bi_load_program(GPUExec *e, BIProgram *p, uint64_t pc, bool store_on
 {
     unsigned quads = 0;
     for (;;) {
-        if (p->count == BI_MAX_CLAUSES) { return false; }
+        if (p->count == BI_MAX_CLAUSES) {
+            bi_note_fail(e, "program-clause-limit", pc, NULL, p->count, 0);
+            return false;
+        }
         BIClause *c = &p->clauses[p->count++];
-        if (!bi_decode_clause(e, pc, c)) { return false; }
+        if (!bi_decode_clause(e, pc, c)) {
+            bi_note_fail(e, "program-decode", pc, c, p->count - 1, 0);
+            return false;
+        }
         quads += c->size / 16;
-        if (quads > BI_MAX_QUADS) { return false; }
+        if (quads > BI_MAX_QUADS) {
+            bi_note_fail(e, "program-quad-limit", pc, c, p->count - 1, 0);
+            return false;
+        }
         unsigned flow = (c->header >> 11) & 7;
         unsigned message = (c->header >> 35) & 31;
         if ((c->header & (31u | (3u << 5) | (1u << 14) | (store_only ? 0 : (1u << 15)))) ||
-            (flow != 0 && flow != 3) ||
-            (message != 0 && message != 2 && message != 6)) { return false; }
+            flow > 7 ||
+            (message != 0 && message != 2 && message != 6)) {
+            bi_note_fail(e, "program-clause-header", pc, c, p->count - 1, 0);
+            return false;
+        }
         unsigned messages = 0;
         for (unsigned i = 0; i < c->count; i++) {
             BIOp f = bi_opcode(c->instrs[i].fma_bits, true);
             BIOp a = bi_opcode(c->instrs[i].add_bits, false);
-            if (!f || !a || (store_only && (a == BI_LD_ATTR || a == BI_LEA_ATTR || a == BI_ST_CVT))) { return false; }
+            if (!f || !a || (store_only && (a == BI_LD_ATTR || a == BI_LEA_ATTR || a == BI_ST_CVT))) {
+                bi_note_fail(e, !f ? "program-fma-opcode" : "program-add-opcode",
+                             pc, c, p->count - 1, i);
+                return false;
+            }
             unsigned expected = (a == BI_LD_ATTR || a == BI_LEA_ATTR) ? 2 :
                                 (a == BI_ST_CVT || a == BI_STORE) ? 6 : 0;
             if (expected) {
-                if (expected != message || ++messages > 1) { return false; }
+                if (expected != message || ++messages > 1) {
+                    bi_note_fail(e, "program-message", pc, c, p->count - 1, i);
+                    return false;
+                }
             }
         }
-        if (!!messages != !!message) { return false; }
+        if (!!messages != !!message) {
+            bi_note_fail(e, "program-message-mismatch", pc, c, p->count - 1, 0);
+            return false;
+        }
         p->tuples += c->count;
         pc += c->size;
         if (!flow) { break; }
@@ -857,19 +1041,24 @@ static bool bi_commit_stores(GPUExec *e, BIProgram *p)
     return true;
 }
 
-static uint32_t gpu_shader_job(GPUExec *e, uint64_t head, bool compute)
+static uint32_t gpu_shader_job_at(GPUExec *e, uint64_t head, bool compute,
+                                 unsigned draw_off, unsigned job_bytes)
 {
-    uint8_t job[192]; uint32_t result = 0x40;
+    uint8_t job[384]; uint32_t result = 0x40;
     BIProgram *p = calloc(1, sizeof(*p));
     if (!p) { return 0x40; }
     fenv_t host_fp;
     if (feholdexcept(&host_fp)) { free(p); return 0x40; }
     if (fesetround(FE_TONEAREST)) { fesetenv(&host_fp); free(p); return 0x40; }
-    if (!gpu_memory(e, head, job, sizeof(job), false)) { result = 0x42; goto done; }
+    if (job_bytes > sizeof(job) || draw_off + 128 > job_bytes) { goto done; }
+    if (!gpu_memory(e, head, job, job_bytes, false)) { result = 0x42; goto done; }
     e->unsupported_stage = compute ? "compute-job-configuration" : "vertex-job-configuration";
-    if (!(job[16] & 1) || (gpu_u32(job + 40) & ~(15u << 26)) ||
-        gpu_u32(job + 44) || gpu_u64(job + 48) || gpu_u64(job + 56)) { goto done; }
-    memcpy(p->draw, job + 64, 128);
+    /* Indexed Vertex jobs reuse the tiler primitive words at +40. */
+    if (!(job[16] & 1) ||
+        (draw_off == 64 && ((gpu_u32(job + 40) & ~(15u << 26)) ||
+                            gpu_u32(job + 44) || gpu_u64(job + 48) ||
+                            gpu_u64(job + 56)))) { goto done; }
+    memcpy(p->draw, job + draw_off, 128);
     /* Vertex: one-dimensional, one instance. Compute: exactly one invocation,
      * no thread-ID preloads, TLS or workgroup memory. Both use the same ALU
      * and transactional store interpreter; compute cannot access attributes. */
@@ -886,10 +1075,22 @@ static uint32_t gpu_shader_job(GPUExec *e, uint64_t head, bool compute)
     }
     e->unsupported_stage = compute ? "compute-renderer-state" : "vertex-renderer-state";
     uint64_t pc = gpu_u64(p->state);
-    if (!pc || (pc & 15) || gpu_u32(p->state + 8) ||
-        (gpu_u32(p->state + 16) & ~0x080020ffu) ||
-        (gpu_u32(p->state + 48) & ~((127u << 15) | (1u << 13) | (1u << 14))) ||
-        gpu_u64(p->state + 56)) { goto done; }
+    e->debug_pc = pc;
+    e->debug_fma = gpu_u32(p->state + 8);
+    e->debug_add = gpu_u32(p->state + 16);
+    e->debug_header = gpu_u32(p->state + 48);
+    e->debug_clause = gpu_u32(p->state + 12);
+    e->debug_tuple = gpu_u32(p->state + 52);
+    if (!pc || (pc & 15)) { e->unsupported_detail = "vertex-pc"; goto done; }
+    if (gpu_u32(p->state + 8)) { e->unsupported_detail = "vertex-resources"; goto done; }
+    if (gpu_u32(p->state + 16) & ~0x0800f0ffu) {
+        e->unsupported_detail = "vertex-props"; goto done;
+    }
+    if (gpu_u32(p->state + 48) & ~((127u << 15) | (1u << 13) | (1u << 14) |
+                                   (1u << 10) | (1u << 11))) {
+        e->unsupported_detail = "vertex-preload"; goto done;
+    }
+    /* Secondary shaders are executed after the primary vertex pass. */
     if (compute) {
         uint8_t storage[32];
         if (gpu_u32(p->state + 12) || gpu_u32(p->state + 52) ||
@@ -919,6 +1120,37 @@ static uint32_t gpu_shader_job(GPUExec *e, uint64_t head, bool compute)
     for (unsigned v = 0; v <= inv; v++) {
         if (!bi_run_vertex(e, p, v)) { goto done; }
     }
+    if (!compute && gpu_u64(p->state + 56)) {
+        BIProgram *secondary = calloc(1, sizeof(*secondary));
+        uint64_t secondary_pc = gpu_u64(p->state + 56);
+        if (!secondary) { goto done; }
+        memcpy(secondary->draw, p->draw, 128);
+        memcpy(secondary->state, p->state, 64);
+        gpu_put32(secondary->state + 48, gpu_u32(p->state + 52));
+        secondary->stores = p->stores;
+        secondary->store_count = p->store_count;
+        secondary->uniform_count = (gpu_u32(secondary->state + 48) >> 15) & 127;
+        e->unsupported_stage = "vertex-secondary-program";
+        if ((secondary_pc & 15) ||
+            (secondary->uniform_count &&
+             !gpu_memory(e, gpu_u64(p->draw + 48), secondary->uniforms,
+                         secondary->uniform_count * 8, false)) ||
+            !bi_load_program(e, secondary, secondary_pc, false)) {
+            free(secondary);
+            goto done;
+        }
+        e->unsupported_stage = "vertex-secondary-execution";
+        for (unsigned v = 0; v <= inv; v++) {
+            if (!bi_run_vertex(e, secondary, v)) {
+                p->store_count = secondary->store_count;
+                free(secondary);
+                goto done;
+            }
+        }
+        p->store_count = secondary->store_count;
+        p->tuples += secondary->tuples;
+        free(secondary);
+    }
     e->unsupported_stage = compute ? "compute-writeback" : "vertex-writeback";
     if (!bi_preflight_stores(e, p) || !bi_commit_stores(e, p)) {
         result = 0x43; goto done;
@@ -931,6 +1163,11 @@ done:
     free(p->stores); free(p);
     fesetenv(&host_fp);
     return result;
+}
+
+static uint32_t gpu_shader_job(GPUExec *e, uint64_t head, bool compute)
+{
+    return gpu_shader_job_at(e, head, compute, 64, 192);
 }
 
 static uint32_t gpu_vertex(GPUExec *e, uint64_t head)

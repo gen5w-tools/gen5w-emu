@@ -4,8 +4,11 @@ No firmware or captured shader binaries are test fixtures. The small programs
 are packed from the public Mesa ISA and compute an independently checked affine
 vertex transform, then store RGBA32F, half varyings and snapped positions.
 """
+import os
 from pathlib import Path
+import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -106,6 +109,43 @@ int main(void) {
     }
     for(unsigned i=64;i<128;i++)assert(at(VA+0x5000)[i]==0xa5);
     assert(e.bytes_written==68 && gpu_u32(at(VA))==1);
+    /* The secondary shader narrows two f32 attributes in the FMA slot.
+     * The two half midpoints round in opposite directions; ST_CVT expands
+     * the packed result to RG32F so both lanes are visible in guest memory. */
+    for(unsigned variant=0;variant<4;variant++) {
+        fixture();
+        gpu_put32(at(VA+0x2300),175u<<22);
+        gpu_put32(at(VA+0x2208),8);
+        pack(at(VA+0x3030),0x701963,0xc9a88,regbits(5,4,60,0,12,0),0,6,0);
+        gpu_put32(at(VA+0x1034),1<<15 | 1<<13 | 1<<14);
+        put64(at(VA+0x1038),VA+0x3100);
+        memcpy(at(VA+0x3100),at(VA+0x3000),64);
+        /* Mesa ISA.xml: FMA exact 0x6e8000, src0 at bit 0, src1 at bit 3. */
+        unsigned src0=variant==1?2:variant==3?6:0;
+        uint32_t narrow=0x6e8000 | 1u<<3 | src0;
+        if(variant==2)narrow|=7u<<10; /* reserved rounding */
+        pack(at(VA+0x3110),narrow,0x3d964,regbits(0,1,0,0,3,0),3,0,0);
+        pack(at(VA+0x3120),0x701963,0xc0008,regbits(2,1,0,0,8,0),3,2,58);
+        for(unsigned v=0;v<4;v++) {
+            gpu_put32(at(VA+0x4000+v*16),0x3f801000);
+            gpu_put32(at(VA+0x4004+v*16),0xc0003000);
+        }
+        e=context();
+        if(variant==0) {
+            assert(run(&e)==1 && e.shader_tuples==32);
+            for(unsigned v=0;v<4;v++) {
+                assert(gpu_u32(at(VA+0x5000+v*8))==0x3f800000);
+                assert(gpu_u32(at(VA+0x5004+v*8))==0xc0004000);
+            }
+        } else {
+            /* Reject a prohibited source, reserved rounding or undefined t0
+             * without committing the primary shader's already queued writes. */
+            assert(run(&e)==0x40 && e.bytes_written==4);
+            assert(e.unsupported_detail &&
+                   !strcmp(e.unsupported_detail,variant==3?"vertex-fma-alu":"program-fma-opcode"));
+        }
+        for(unsigned i=variant==0?32:0;i<128;i++)assert(at(VA+0x5000)[i]==0xa5);
+    }
     /* A single compute invocation writes real data through the same journal.
      * No vertex attributes, ID preloads, TLS or shared memory are admitted. */
     fixture();
@@ -259,6 +299,31 @@ int main(void) {
         assert(bi_alu(BI_FADD,bits,true,inputs,0,&out));
         assert(out.u==bi_uint(x-y));
     }
+    /* Navi loads RG16I positions with LD_ATTR_IMM.f32 and .f16. */
+    assert(bi_opcode(0x43808,false)==BI_LD_ATTR);
+    assert(bi_opcode(0x40808,false)==BI_LD_ATTR);
+    assert(bi_opcode(0xc0808,false)==BI_LEA_ATTR);
+    assert(bi_opcode(0xc0011,false)==BI_LEA_ATTR);
+    assert(bi_opcode(0x76011,false)==BI_V2F32_TO_V2F16);
+    assert(bi_opcode(0x81423,false)==BI_HFMAX);
+    {
+        BIValue conv[4]={bi_value(bi_uint(1.0f)),bi_value(bi_uint(-2.0f)),{0},{0}};
+        BIValue packed={0};
+        assert(bi_alu(BI_V2F32_TO_V2F16,0x76011,false,conv,0,&packed));
+        assert(packed.u==0xc0003c00u);
+    }
+    fixture();
+    gpu_put32(at(VA+0x2100),(204u<<22)|(16u<<10));
+    gpu_put32(at(VA+0x2008),4);gpu_put32(at(VA+0x200c),16);
+    for(unsigned v=0;v<4;v++) {
+        int16_t xy[2]={(int16_t)(-2+v),(int16_t)(3-v)};
+        memcpy(at(VA+0x4000+v*4),xy,4);
+    }
+    e=context();assert(run(&e)==1 && e.vertex_invocations==4);
+    for(unsigned v=0;v<4;v++) {
+        float expected[4]={(-2.0f+v)*2+1,3.0f-v,0,1};
+        assert(!memcmp(at(VA+0x5000+v*16),expected,16));
+    }
     assert(!bi_opcode(1u<<13,true)); /* Directed rounding remains unsupported. */
     assert(bi_alu(BI_FMA,0,true,s,0,&out));
     BIRegs r={0};BIValue regs[64]={0};
@@ -284,14 +349,23 @@ int main(void) {
     return 0;
 }
 '''
+        windows = sys.platform == 'win32'
+        sanitizers = () if windows else ('-fsanitize=address,undefined', '-fno-omit-frame-pointer')
+        private = ROOT / '.build/msys64/clang64/bin/clang.exe'
+        default_cc = (str(private) if private.is_file() else 'clang') if windows else 'cc'
+        cc = os.environ.get('CC') or default_cc
+        compiler = [cc] if Path(cc).is_file() else shlex.split(cc)
+        env = os.environ.copy()
+        if windows and private.parent.is_dir():
+            env['PATH'] = str(private.parent) + os.pathsep + env.get('PATH', os.defpath)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'test.c'
-            binary = Path(tmp) / 'test'
+            binary = Path(tmp) / ('test.exe' if windows else 'test')
             path.write_text(source)
-            subprocess.run(['cc', '-std=c11', '-O1', '-g', '-fsanitize=address,undefined',
-                            '-fno-omit-frame-pointer', '-I', str(ROOT / 'runtime/qemu/hw/arm'),
-                            str(path), '-o', str(binary), '-lm'], check=True)
-            subprocess.run([str(binary)], check=True)
+            subprocess.run([*compiler, '-std=c11', '-O1', '-g', '-UNDEBUG', *sanitizers,
+                            '-I', str(ROOT / 'runtime/qemu/hw/arm'), str(path),
+                            '-o', str(binary), '-lm'], env=env, check=True)
+            subprocess.run([str(binary)], env=env, check=True)
 
 
 if __name__ == '__main__':

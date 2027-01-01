@@ -5,7 +5,8 @@
 #ifndef GEN5W_GPU_EXEC_H
 #define GEN5W_GPU_EXEC_H
 
-#ifdef GEN5W_GPU_METAL
+#if defined(GEN5W_GPU_METAL) || defined(GEN5W_VULKAN)
+#define GEN5W_GPU_ACCEL
 #include "gen5w-gpu-metal.h"
 #endif
 
@@ -20,7 +21,7 @@ typedef enum GPUFaultType {
 } GPUFaultType;
 typedef struct GPUExec {
     GPUPipeline *pipeline;
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
     GPUMetal *metal;
     uint32_t metal_pixels, metal_render_pixels, metal_clears;
 #endif
@@ -39,6 +40,12 @@ typedef struct GPUExec {
     uint32_t vertex_invocations, shader_tuples;
     uint32_t tiler_triangles, raster_pixels;
     const char *unsupported_stage; /* Host diagnosis only, never a guest status. */
+    const char *unsupported_detail; /* Host diagnosis only, never a guest status. */
+    uint64_t debug_pc;
+    uint64_t debug_header;
+    uint32_t debug_fma, debug_add, debug_clause, debug_tuple;
+    uint32_t debug_attr_index, debug_attr_vertex, debug_attr_instance;
+    uint32_t debug_attr_count, debug_attr_format, debug_attr_type;
     struct { uint64_t va, pa; bool valid, writable; } tlb[64];
 } GPUExec;
 
@@ -397,7 +404,7 @@ static uint32_t gpu_clear_fragment(GPUExec *e, const uint8_t *job)
     if (!gpu_clear_rows(e, map, output, stride, start_byte, end_byte,
                         first_row, last_row, unit, rows_per_tile, NULL, 0)) { return 0x43; }
     uint8_t *clear_row = NULL;
-#ifdef GEN5W_GPU_METAL
+#ifdef GEN5W_GPU_ACCEL
     if (e->metal && (uint64_t)(end_byte - start_byte) * (last_row - first_row) >= 8192) {
         clear_row = gpu_metal_clear_row(e->metal, color, sizeof(row));
         e->metal_clears += clear_row != NULL;
@@ -454,6 +461,12 @@ static uint32_t gpu_write_value(GPUExec *e, const uint8_t *job)
 #include "gen5w-bifrost.h"
 #include "gen5w-raster.h"
 
+static uint32_t gpu_indexed_vertex(GPUExec *e, uint64_t head)
+{
+    uint32_t result = gpu_shader_job_at(e, head, false, 256, 384);
+    return result == 1 ? gpu_tiler(e, head) : result;
+}
+
 /* Bounded chain execution. Unknown job types and dependencies never succeed. */
 static uint32_t gpu_execute(GPUExec *e, uint64_t *head, uint32_t config)
 {
@@ -509,6 +522,7 @@ static uint32_t gpu_execute(GPUExec *e, uint64_t *head, uint32_t config)
             if (completed[i] == index) { goto abort; }
         }
         e->unsupported_stage = "job-type-or-payload";
+        e->debug_attr_type = job[16] >> 1;
         result = 1;
         switch (job[16] >> 1) {
         case 1: break; /* NULL has no payload effects. */
@@ -522,6 +536,7 @@ static uint32_t gpu_execute(GPUExec *e, uint64_t *head, uint32_t config)
         case 4: result = gpu_shader_job(e, *head, true); break;
         case 5: result = gpu_vertex(e, *head); break;
         case 7: result = gpu_tiler(e, *head); break;
+        case 10: result = gpu_indexed_vertex(e, *head); break;
         case 9:
             result = gpu_fragment(e, job);
             /* A fragment either consumes its polygon list or retains the

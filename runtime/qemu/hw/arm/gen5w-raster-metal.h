@@ -208,6 +208,69 @@ done:
     return done;
 }
 
+enum { GPU_METAL_IR_CACHE = 32 };
+
+/* Lower reads these program/draw fields; uniforms change per draw. */
+typedef struct GPUMetalIRKey {
+    bool textured, nonempty, direct;
+    unsigned count, export_format, uniform_count;
+    uint32_t preload, state;
+    uint32_t uniforms[254];
+    BIClause clauses[BI_MAX_CLAUSES];
+    GPUFragmentTuple decoded[BI_MAX_CLAUSES][8];
+} GPUMetalIRKey;
+
+typedef struct GPUMetalIRSlot {
+    GPUMetalIRKey key;
+    GPUFragmentIR *ir;
+} GPUMetalIRSlot;
+
+static GPUMetalIRSlot gpu_metal_ir_cache[GPU_METAL_IR_CACHE];
+static GPUMetalIRKey gpu_metal_ir_scratch;
+static unsigned gpu_metal_ir_cache_n, gpu_metal_ir_cache_next;
+
+static void gpu_metal_ir_key(GPUMetalIRKey *key, const GPUDraw *d,
+                             const GPUFragmentProgram *program)
+{
+    memset(key, 0, sizeof(*key));
+    key->textured = d->textured;
+    key->nonempty = d->count != 0;
+    key->direct = program->direct_texture_export;
+    key->count = program->count;
+    key->export_format = program->export_format;
+    key->uniform_count = program->p.uniform_count;
+    key->preload = gpu_u32(d->state + 60);
+    key->state = gpu_u32(d->state + 48);
+    memcpy(key->uniforms, program->p.uniforms,
+           program->p.uniform_count * 2 * sizeof(*key->uniforms));
+    memcpy(key->clauses, program->clauses, program->count * sizeof(*key->clauses));
+    memcpy(key->decoded, program->decoded, program->count * sizeof(*key->decoded));
+}
+
+static GPUFragmentIR *gpu_metal_ir_lookup(const GPUMetalIRKey *key)
+{
+    for (unsigned i = 0; i < gpu_metal_ir_cache_n; i++) {
+        if (!memcmp(&gpu_metal_ir_cache[i].key, key, sizeof(*key))) {
+            return gpu_metal_ir_cache[i].ir;
+        }
+    }
+    return NULL;
+}
+
+static void gpu_metal_ir_store(const GPUMetalIRKey *key, GPUFragmentIR *ir)
+{
+    unsigned i = gpu_metal_ir_cache_n;
+    if (i == GPU_METAL_IR_CACHE) {
+        i = gpu_metal_ir_cache_next;
+        gpu_metal_ir_cache_next = (gpu_metal_ir_cache_next + 1) % GPU_METAL_IR_CACHE;
+        free(gpu_metal_ir_cache[i].ir);
+    } else {
+        gpu_metal_ir_cache_n++;
+    }
+    gpu_metal_ir_cache[i].key = *key;
+    gpu_metal_ir_cache[i].ir = ir;
+}
+
 static bool gpu_metal_submit_program(GPUExec *e, const GPUDraw *d,
                                      const GPUFragmentProgram *program,
                                      const GPUMetalDraw *draw,
@@ -217,34 +280,38 @@ static bool gpu_metal_submit_program(GPUExec *e, const GPUDraw *d,
                                      const GPUTileMap *tiles,
                                      uint8_t *image, unsigned width, uint32_t *pixels)
 {
-    GPUFragmentIR *ir = calloc(1, sizeof(*ir));
-    if (!ir) { return false; }
-    bool ok = false;
-    if (gpu_fragment_lower(ir, program, d)) {
-        GPUMetalFragment fragment = {
-            .op_count = ir->count, .flags = gpu_u32(d->blend),
-            .equation = gpu_u32(d->blend + 4), .opaque = (gpu_u32(d->blend + 8) & 3) == 1,
-        };
-        const uint8_t *data[2] = {0};
-        unsigned offset = 0;
-        const GPUTexture *textures[] = {texture, texture2};
-        for (unsigned m = 0; m < 2; m++) {
-            const GPUTexture *t = textures[m];
-            if (!t || !t->pixels) { continue; }
-            fragment.texture[m] = (GPUMetalTexture){
-                offset, t->width, t->height, t->order, t->swizzle, t->wrap_s, t->wrap_t,
-                t->nearest | (t->unnormalized << 1),
-            };
-            offset += t->width * t->height;
-            data[m] = t->pixels;
+    gpu_metal_ir_key(&gpu_metal_ir_scratch, d, program);
+    GPUFragmentIR *ir = gpu_metal_ir_lookup(&gpu_metal_ir_scratch);
+    if (!ir) {
+        ir = calloc(1, sizeof(*ir));
+        if (!ir) { return false; }
+        if (!gpu_fragment_lower(ir, program, d)) {
+            free(ir);
+            return false;
         }
-        ok = gpu_metal_shade(e->metal, draw, &fragment, ir->ops, ir->constants,
-                            ir->constant_count, data, varyings, varying_count, triangles,
-                            tiles, image + ((size_t)draw->y * width + draw->x) * 4,
-                            width * 4, pixels);
+        gpu_metal_ir_store(&gpu_metal_ir_scratch, ir);
     }
-    free(ir);
-    return ok;
+    GPUMetalFragment fragment = {
+        .op_count = ir->count, .flags = gpu_u32(d->blend),
+        .equation = gpu_u32(d->blend + 4), .opaque = (gpu_u32(d->blend + 8) & 3) == 1,
+    };
+    const uint8_t *data[2] = {0};
+    unsigned offset = 0;
+    const GPUTexture *textures[] = {texture, texture2};
+    for (unsigned m = 0; m < 2; m++) {
+        const GPUTexture *t = textures[m];
+        if (!t || !t->pixels) { continue; }
+        fragment.texture[m] = (GPUMetalTexture){
+            offset, t->width, t->height, t->order, t->swizzle, t->wrap_s, t->wrap_t,
+            t->nearest | (t->unnormalized << 1),
+        };
+        offset += t->width * t->height;
+        data[m] = t->pixels;
+    }
+    return gpu_metal_shade(e->metal, draw, &fragment, ir->ops, ir->constants,
+                           ir->constant_count, data, varyings, varying_count, triangles,
+                           tiles, image + ((size_t)draw->y * width + draw->x) * 4,
+                           width * 4, pixels);
 }
 
 static bool gpu_metal_varyings(const GPUTriangle *t, GPUMetalTriangle *out,
@@ -350,6 +417,21 @@ static bool gpu_metal_program_draw(GPUExec *e, const GPUDraw *d,
     size_t area = (size_t)draw.width * draw.height;
     unsigned min_area = !d->textured && (gpu_u32(d->blend + 8) & 3) == 1 ? 65536 : 2048;
     if (area < min_area || area > count * 2 || area * draw.count > 67108864) { return false; }
+#ifdef GEN5W_VULKAN
+    /* Vulkan still builds dense perspective varyings on the CPU, making
+     * the CPU rasterizer faster for large perspective draws. */
+    if (area >= 65536) {
+        for (unsigned i = 0; i < draw.count; i++) {
+            const GPUTriangle *t = &d->tri[visible[i]];
+            int exponent;
+            if (t->reciprocal_w[0] != t->reciprocal_w[1] ||
+                t->reciprocal_w[0] != t->reciprocal_w[2] ||
+                frexpf(t->reciprocal_w[0], &exponent) != 0.5f) {
+                return false;
+            }
+        }
+    }
+#endif
 
     unsigned sets = d->textured ? (texture2->pixels ? 2 : 1) : 0;
     uint32_t *varyings = NULL;

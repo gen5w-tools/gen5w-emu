@@ -70,6 +70,11 @@ cargo build --locked --release --manifest-path runtime/micom/Cargo.toml
 swift build --package-path supervisor -c release --product gen5w
 ```
 
+Optional Vulkan rendering on Linux needs Vulkan headers, `glslangValidator`
+or `glslang`, and `pkg-config` with `gmodule-2.0` at build time. At runtime it
+needs `libvulkan.so.1` and a compatible Vulkan driver. QEMU uses the CPU
+renderer without Vulkan support.
+
 Follow the [native Linux build and installation guide](supervisor/linux/README.md#build-natively-on-linux)
 to install MICOM, configure `PATH`, and create a VM. The guide also covers image management,
 VM configuration, snapshots, USB, and native testing.

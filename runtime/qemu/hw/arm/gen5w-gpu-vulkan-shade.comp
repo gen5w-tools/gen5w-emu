@@ -1,0 +1,554 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "gen5w-gpu-vulkan-common.glsl"
+
+layout(local_size_x = 32, local_size_y = 4) in;
+
+struct Triangle {
+    int64_t edge[3], dx[3], dy[3];
+    uint u_offset, v_offset, u_axis, v_axis;
+    uint minx, miny, maxx, maxy;
+    uint vary[2];
+};
+
+struct Draw {
+    Triangle triangles[2];
+    uint x, y, width, height, count, color, mode;
+    uint texture_width, order, swizzle, tile_map;
+    uint pad;
+};
+
+struct FragmentTexture {
+    uint offset, width, height, order, swizzle, wrap_s, wrap_t, flags;
+};
+
+struct Fragment {
+    FragmentTexture texture[2];
+    uint op_count, flags, equation, opaque;
+};
+
+struct FragmentOp {
+    uint op, bits, dst, src;
+};
+
+layout(scalar, binding = 0) buffer Image { uint image[]; };
+layout(scalar, binding = 1) uniform DrawBlock { Draw draw; };
+layout(scalar, binding = 2) readonly buffer Textures { uint textures[]; };
+layout(scalar, binding = 3) readonly buffer Varyings { uint varyings[]; };
+layout(scalar, binding = 4) readonly buffer Tiles { uint tiles[]; };
+layout(scalar, binding = 5) uniform FragmentBlock { Fragment state; };
+layout(scalar, binding = 6) buffer Stats { uint stats[]; };
+layout(scalar, binding = 7) readonly buffer Ops { FragmentOp ops[]; };
+layout(scalar, binding = 8) readonly buffer Constants { uint constants[]; };
+layout(scalar, binding = 9) readonly buffer Triangles { Triangle triangles[]; };
+
+struct BlendFloat {
+    uint64_t mantissa;
+    int exponent;
+    bool negative;
+};
+
+struct BlendWide {
+    uint64_t hi, lo;
+};
+
+BlendFloat blend_float(uint bits)
+{
+    BlendFloat outv;
+    if ((bits & 0x80000000u) != 0) { outv.mantissa = 0; outv.exponent = 0; outv.negative = false; return outv; }
+    if (bits >= 0x3f800000u) { outv.mantissa = uint64_t(1) << 52; outv.exponent = 0; outv.negative = false; return outv; }
+    uint exp = bits >> 23;
+    uint fraction = bits & 0x7fffff;
+    if (exp != 0) {
+        outv.mantissa = uint64_t(fraction | 0x800000) << 29;
+        outv.exponent = int(exp) - 127;
+        outv.negative = false;
+        return outv;
+    }
+    if (fraction == 0) { outv.mantissa = 0; outv.exponent = 0; outv.negative = false; return outv; }
+    uint shift = clz32(fraction) - 8;
+    outv.mantissa = uint64_t(fraction) << (29 + shift);
+    outv.exponent = -126 - int(shift);
+    outv.negative = false;
+    return outv;
+}
+
+BlendFloat blend_unorm(uint n, uint d)
+{
+    BlendFloat outv;
+    if (n == 0) { outv.mantissa = 0; outv.exponent = 0; outv.negative = false; return outv; }
+    int exp = int(clz32(d)) - int(clz32(n));
+    if ((n << -exp) < d) { exp--; }
+    uint shift = 20 - exp;
+    uint64_t high = (uint64_t(n) << 32) / d;
+    uint64_t rest = ((uint64_t(n) << 32) - high * d) << shift;
+    uint64_t mantissa = (high << shift) + (rest + d / 2) / d;
+    outv.mantissa = mantissa;
+    outv.exponent = exp;
+    outv.negative = false;
+    return outv;
+}
+
+BlendWide blend_align(BlendWide a, uint shift)
+{
+    BlendWide outv;
+    if (shift == 0) { return a; }
+    if (shift < 64) {
+        outv.hi = a.hi >> shift;
+        outv.lo = (a.hi << (64 - shift)) | (a.lo >> shift) | (((a.lo << (64 - shift)) != 0) ? 1 : 0);
+        return outv;
+    }
+    if (shift == 64) { outv.hi = 0; outv.lo = a.hi | (a.lo != 0 ? 1 : 0); return outv; }
+    if (shift < 128) {
+        outv.hi = 0;
+        outv.lo = (a.hi >> (shift - 64)) | (((a.hi << (128 - shift)) != 0 || a.lo != 0) ? 1 : 0);
+        return outv;
+    }
+    outv.hi = 0;
+    outv.lo = (a.hi != 0 || a.lo != 0) ? 1 : 0;
+    return outv;
+}
+
+BlendFloat blend_pack(BlendWide value, int exp, bool neg)
+{
+    BlendFloat outv;
+    if ((value.hi | value.lo) == 0) { outv.mantissa = 0; outv.exponent = 0; outv.negative = false; return outv; }
+    int lead = value.hi != 0 ? 127 - int(clz64(value.hi)) : 63 - int(clz64(value.lo));
+    int shift = lead - 54;
+    uint64_t rounded = shift > 0 ? blend_align(value, uint(shift)).lo : value.lo << uint(-shift);
+    uint64_t mantissa = rounded >> 2;
+    mantissa += ((rounded & 3) > 2 || ((rounded & 3) == 2 && (mantissa & 1) != 0)) ? 1 : 0;
+    exp += lead - 126;
+    if ((mantissa >> 53) != 0) { mantissa >>= 1; exp++; }
+    outv.mantissa = mantissa;
+    outv.exponent = exp;
+    outv.negative = neg;
+    return outv;
+}
+
+BlendFloat blend_sum(BlendWide a, int ae, bool an, BlendWide b, int be, bool bn)
+{
+    if ((a.hi | a.lo) == 0) { return blend_pack(b, be, bn); }
+    if ((b.hi | b.lo) == 0) { return blend_pack(a, ae, an); }
+    int exp = max(ae, be);
+    a = blend_align(a, uint(exp - ae));
+    b = blend_align(b, uint(exp - be));
+    if (an == bn) {
+        uint64_t lo = a.lo + b.lo;
+        BlendWide sum;
+        sum.hi = a.hi + b.hi + (lo < a.lo ? 1 : 0);
+        sum.lo = lo;
+        return blend_pack(sum, exp, an);
+    }
+    if (a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)) {
+        BlendWide temp = a; a = b; b = temp; an = bn;
+    }
+    BlendWide diff;
+    diff.hi = a.hi - b.hi - (a.lo < b.lo ? 1 : 0);
+    diff.lo = a.lo - b.lo;
+    return blend_pack(diff, exp, an);
+}
+
+BlendFloat blend_add(BlendFloat a, BlendFloat b)
+{
+    BlendWide aw, bw;
+    aw.hi = a.mantissa << 10; aw.lo = 0;
+    bw.hi = b.mantissa << 10; bw.lo = 0;
+    return blend_sum(aw, a.exponent, a.negative, bw, b.exponent, b.negative);
+}
+
+BlendFloat blend_fma(BlendFloat a, BlendFloat b, BlendFloat c)
+{
+    if (a.mantissa == 0 || b.mantissa == 0) { return c; }
+    uint64_t al = uint(a.mantissa), bl = uint(b.mantissa);
+    uint64_t ah = a.mantissa >> 32, bh = b.mantissa >> 32;
+    uint64_t cross = al * bh + bl * ah, low = al * bl;
+    uint64_t lo = low + (cross << 32);
+    uint64_t hi = ah * bh + (cross >> 32) + (lo < low ? 1 : 0);
+    uint shift = clz64(hi) - 1;
+    BlendWide prod, cw;
+    prod.hi = (hi << shift) | (lo >> (64 - shift));
+    prod.lo = lo << shift;
+    cw.hi = c.mantissa << 10; cw.lo = 0;
+    return blend_sum(prod, a.exponent + b.exponent + 22 - int(shift), a.negative != b.negative,
+                     cw, c.exponent, c.negative);
+}
+
+uint blend_exact(uvec4 words, uint dst, uint c, uint f, uint flags)
+{
+    BlendFloat zero; zero.mantissa = 0; zero.exponent = 0; zero.negative = false;
+    BlendFloat one; one.mantissa = uint64_t(1) << 52; one.exponent = 0; one.negative = false;
+    BlendFloat s = blend_float(words[c]);
+    BlendFloat d = blend_unorm((dst >> (8 * c)) & 255, 255);
+    BlendFloat a = (f & 3) == 1 ? zero : (f & 3) == 2 ? s : d;
+    uint bsel = (f >> 4) & 3, csel = (f >> 8) & 7;
+    BlendFloat minus_d = d;
+    minus_d.negative = true;
+    BlendFloat b = bsel == 0 ? blend_add(s, minus_d) :
+                   bsel == 1 ? blend_add(s, d) : bsel == 2 ? s : d;
+    BlendFloat twice_s = s;
+    twice_s.exponent++;
+    BlendFloat factor = csel == 1 ? zero : csel == 2 ? s : csel == 3 ? d :
+                        csel == 4 ? twice_s : csel == 5 ? blend_float(words.w) :
+                        csel == 6 ? blend_unorm(dst >> 24, 255) : blend_unorm(flags >> 16, 65535);
+    if ((f & 8) != 0) { a.negative = !a.negative; }
+    if ((f & 128) != 0) { b.negative = !b.negative; }
+    if ((f & 2048) != 0) {
+        factor.negative = !factor.negative;
+        factor = blend_add(one, factor);
+    }
+    BlendFloat value = blend_fma(b, factor, a);
+    if (value.negative || value.mantissa == 0) { return 0; }
+    if (value.exponent >= 0) { return 255; }
+    BlendFloat scale; scale.mantissa = uint64_t(255) << 45; scale.exponent = 7; scale.negative = false;
+    value = blend_fma(value, scale, zero);
+    if (value.exponent < -1) { return 0; }
+    uint shift = 52 - value.exponent;
+    uint64_t integer = value.mantissa >> shift;
+    uint64_t fraction = value.mantissa & ((uint64_t(1) << shift) - 1);
+    uint64_t midpoint = uint64_t(1) << (shift - 1);
+    return uint(integer + ((fraction > midpoint || (fraction == midpoint && (integer & 1) != 0)) ? 1 : 0));
+}
+
+uint half_alu(uint op, uint bits, uvec3 src, inout bool failed)
+{
+    bool fused = op == GPU_F_HFMA;
+    bool fma_unit = (bits & (1u << 23)) != 0;
+    uint packed = 0;
+    for (uint lane = 0; lane < 2; lane++) {
+        float x = half_lane(src.x, (bits >> 9) & 3, lane,
+                            !fused && !fma_unit && (bits & (1u << 15)) != 0,
+                            !fused && (bits & (1u << 7)) != 0);
+        float y = half_lane(src.y, (bits >> 11) & 3, lane,
+                            !fused && !fma_unit && (bits & (1u << 6)) != 0,
+                            (bits & (1u << (fused ? 17 : 8))) != 0);
+        float z = fused ? half_lane(src.z, (bits >> 19) & 3, lane, false,
+                                    (bits & (1u << 18)) != 0) : y;
+        float product = fused ? x * y : x;
+        float value = product + z;
+        uint raw = floatBitsToUint(value);
+        uint exponent = (raw >> 23) & 255;
+        uint shift = exponent < 113 ? 126 - exponent : 13;
+        if (exponent < 255 && shift < 32 &&
+            ((raw | 0x800000u) & ((1u << shift) - 1)) == (1u << (shift - 1))) {
+            float large = abs(product) < abs(z) ? z : product;
+            float small = abs(product) < abs(z) ? product : z;
+            float residual = small - (value - large);
+            bool toward_zero = (residual > 0) != (value > 0);
+            int power_boundary = ((raw & 0x7fffff) == 0 && toward_zero) ? 1 : 0;
+            if (abs(residual) > ldexp(1.0, int(exponent) - 180 - power_boundary)) {
+                raw += (residual > 0) == (value > 0) ? 1u : uint(-1);
+                value = uintBitsToFloat(raw);
+            }
+        }
+        value = float_result(value, fused || fma_unit ? (bits >> 15) & 3 : 0, bits);
+        failed = failed || isnan(value);
+        uint h = float_to_half(floatBitsToUint(value));
+        if ((bits & (1u << 24)) != 0 && (h & 0x7fff) == 0x7c00) {
+            h = (h & 0x8000) | 0x7bff;
+        }
+        packed |= h << (16 * lane);
+    }
+    return packed;
+}
+
+bool subnormal(uint raw)
+{
+    return (raw & 0x7f800000u) == 0 && (raw & 0x7fffffu) != 0;
+}
+
+uint scalar_alu(uint op, uint bits, uvec4 src, inout bool failed)
+{
+    if (op == GPU_F_S16_TO_S32) {
+        uint h = (src.x >> (bits & 16)) & 65535;
+        return (h ^ 0x8000u) - 0x8000u;
+    }
+    if (op == GPU_F_MKVEC) {
+        return ((src.x >> ((bits & 64) != 0 ? 16 : 0)) & 65535) |
+               ((src.y >> ((bits & 128) != 0 ? 16 : 0)) << 16);
+    }
+    if (op == GPU_F_SHADDXL) {
+        uint lane = (bits >> 9) & 3;
+        uint index = lane == 2 ? src.y : (src.y >> (lane * 16)) & 65535;
+        return src.x + (index << ((bits >> 6) & 7));
+    }
+    if (op == GPU_F_CSEL) {
+        failed = failed || subnormal(src.x) || subnormal(src.y);
+        float a = uintBitsToFloat(src.x), b = uintBitsToFloat(src.y);
+        uint cmp = (bits >> 12) & 3;
+        return (cmp == 0 ? a == b : cmp == 1 ? a > b : a >= b) ? src.z : src.w;
+    }
+    if (op == GPU_F_FRCP) {
+        uint raw = floatBitsToUint(modifier(src.x, (bits & 16) != 0, (bits & 8) != 0));
+        uint sign = raw & 0x80000000u;
+        uint mant = raw & 0x7fffffu;
+        int exponent = int((raw >> 23) & 255);
+        if (exponent == 255) {
+            failed = failed || (mant != 0 && (bits & (1u << 25)) == 0);
+            return mant != 0 ? 0 : sign;
+        }
+        if (exponent == 0 && mant != 0) {
+            uint shift = clz32(mant) - 8;
+            mant <<= shift;
+            exponent = 1 - int(shift);
+        }
+        uint result = 0x7f800000u;
+        if (exponent >= -1 && (raw & 0x7fffffffu) != 0) {
+            mant |= 0x800000u;
+            int result_exp = 253 - exponent;
+            uint64_t numerator = uint64_t(1) << (47 - max(0, 1 - result_exp));
+            uint quotient = uint(numerator / mant);
+            uint rem = uint(numerator - uint64_t(quotient) * mant);
+            quotient += (2 * rem > mant || (2 * rem == mant && (quotient & 1) != 0)) ? 1 : 0;
+            result = (uint(max(0, result_exp - 1)) << 23) + quotient;
+        }
+        if (result == 0x7f800000u && (bits & (1u << 24)) != 0) { result--; }
+        return sign | result;
+    }
+    bool fma_unit = (bits & (1u << 23)) != 0;
+    if (fma_unit && (op == GPU_F_FMA || op == GPU_F_FADD)) {
+        uint w0[8] = uint[](0,0,0,1,1,2,1,2), w1[8] = uint[](0,1,2,1,2,2,0,0);
+        uint mode = (bits >> 9) & 7;
+        if (w0[mode] != 0) { src.x = half_to_float(src.x >> (16 * (w0[mode] - 1))); }
+        if (w1[mode] != 0) { src.y = half_to_float(src.y >> (16 * (w1[mode] - 1))); }
+    }
+    failed = failed || subnormal(src.x) || subnormal(src.y);
+    float value;
+    if (op == GPU_F_FMA) {
+        failed = failed || subnormal(src.z);
+        value = fma(modifier(src.x, (bits & (1u << 12)) != 0, false),
+                    modifier(src.y, (bits & (1u << 19)) != 0, (bits & (1u << 17)) != 0),
+                    modifier(src.z, (bits & (1u << 20)) != 0, (bits & (1u << 18)) != 0));
+        failed = failed || (value == 0 && (src.x & 0x7fffffffu) != 0 && (src.y & 0x7fffffffu) != 0 &&
+                  ((src.x >> 23) & 255) + ((src.y >> 23) & 255) < 175);
+    } else {
+        float a = modifier(src.x, (bits & (1u << (fma_unit ? 12 : 15))) != 0, (bits & 128) != 0);
+        float b = modifier(src.y, (bits & 64) != 0, (bits & 256) != 0);
+        value = op == GPU_F_FMAX ? max(a, b) : a + b;
+        failed = failed || (op == GPU_F_FADD && value == 0 && a != -b);
+        failed = failed || (op == GPU_F_FMAX && (isnan(a) || isnan(b) ||
+                   (a == 0 && b == 0 && floatBitsToUint(a) != floatBitsToUint(b))));
+    }
+    value = float_result(value, (bits >> (fma_unit ? 15 : 11)) & 3, bits);
+    failed = failed || isnan(value) || subnormal(floatBitsToUint(value));
+    return floatBitsToUint(value);
+}
+
+uint divide_255(float value)
+{
+    uint bits = floatBitsToUint(value);
+    if ((bits & 0x7fffffffu) == 0) { return 0; }
+    uint significand = (bits & 0x7fffff) | 0x800000;
+    uint shift = significand >= (255u << 16) ? 7 : 8;
+    uint quotient = ((significand << shift) + 127) / 255;
+    return (bits & 0x7f800000u) - ((shift + 1) << 23) + quotient;
+}
+
+float coordinate(float value, uint wrap, uint size, bool unnormalized)
+{
+    if (unnormalized) { return clamp(value, 0.0, float(size)); }
+    return (wrap == 8 ? value - floor(value) : clamp(value, 0.0, 1.0)) * size;
+}
+
+int wrap_texel(int x, uint wrap, int size)
+{
+    if (wrap == 8) {
+        x %= size;
+        if (x < 0) { x += size; }
+    }
+    return clamp(x, 0, size - 1);
+}
+
+uint read_texel(FragmentTexture t, int x, int y)
+{
+    uint index = uint(wrap_texel(y, t.wrap_t, int(t.height)) * int(t.width) +
+                      wrap_texel(x, t.wrap_s, int(t.width)));
+    return texel(textures[t.offset + index], t.order, t.swizzle);
+}
+
+uvec4 sample_texture(FragmentTexture t, vec2 uv, bool f32, inout bool failed)
+{
+    if (!finite2(uv) || subnormal(floatBitsToUint(uv.x)) || subnormal(floatBitsToUint(uv.y))) {
+        failed = true;
+        return uvec4(0);
+    }
+    float u = coordinate(uv.x, t.wrap_s, t.width, (t.flags & 2) != 0);
+    float v = coordinate(uv.y, t.wrap_t, t.height, (t.flags & 2) != 0);
+    uvec4 words;
+    if ((t.flags & 1) != 0) {
+        uint color = read_texel(t, int(u), int(v));
+        for (uint c = 0; c < 4; c++) { words[c] = divide_255(float((color >> (8 * c)) & 255)); }
+    } else {
+        u -= 0.5;
+        v -= 0.5;
+        int x = int(floor(u)), y = int(floor(v));
+        float fx = u - x, fy = v - y;
+        uvec4 colors = uvec4(read_texel(t, x, y), read_texel(t, x + 1, y),
+                             read_texel(t, x, y + 1), read_texel(t, x + 1, y + 1));
+        for (uint c = 0; c < 4; c++) {
+            vec4 ch = vec4((colors >> (8 * c)) & 255);
+            float top = fma(ch.y - ch.x, fx, ch.x);
+            float bottom = fma(ch.w - ch.z, fx, ch.z);
+            float value = fma(top, 1.0 - fy, bottom * fy);
+            if (value < 0 || subnormal(floatBitsToUint(value))) {
+                failed = true;
+                value = 0;
+            }
+            words[c] = divide_255(value);
+        }
+    }
+    if (f32) { return words; }
+    return uvec4(float_to_half(words.x) | (float_to_half(words.y) << 16),
+                 float_to_half(words.z) | (float_to_half(words.w) << 16), 0, 0);
+}
+
+uint fragment_color(uvec4 words, bool f32, uint dst, inout bool failed)
+{
+    if (!f32) {
+        words = uvec4(half_to_float(words.x), half_to_float(words.x >> 16),
+                      half_to_float(words.y), half_to_float(words.y >> 16));
+    }
+    if (!finite4(uintBitsToFloat(words))) {
+        failed = true;
+        return dst;
+    }
+    vec4 src = clamp(uintBitsToFloat(words), 0.0, 1.0);
+    if (state.opaque != 0) {
+        uvec4 rgba = uvec4(roundEven(src * 255.0));
+        return rgba.x | (rgba.y << 8) | (rgba.z << 16) | (rgba.w << 24);
+    }
+    if ((state.flags & 0x100) != 0) {
+        src.w = 1;
+        words.w = 0x3f800000u;
+    }
+    vec4 dest = vec4((uvec4(dst) >> uvec4(0, 8, 16, 24)) & 255) * (1.0 / 255.0);
+    uint outv = dst;
+    for (uint c = 0; c < 4; c++) {
+        if ((state.equation & (1u << (28 + c))) == 0) { continue; }
+        uint f = (state.equation >> (c == 3 ? 12 : 0)) & 4095;
+        float s = src[c], d = dest[c];
+        float a = (f & 3) == 1 ? 0 : (f & 3) == 2 ? s : d;
+        uint bsel = (f >> 4) & 3, csel = (f >> 8) & 7;
+        float b = bsel == 0 ? s - d : bsel == 1 ? s + d : bsel == 2 ? s : d;
+        float factor = csel == 1 ? 0 : csel == 2 ? s : csel == 3 ? d :
+                       csel == 4 ? 2 * s : csel == 5 ? src.w :
+                       csel == 6 ? dest.w : (state.flags >> 16) * (1.0 / 65535.0);
+        if ((f & 8) != 0) { a = -a; }
+        if ((f & 128) != 0) { b = -b; }
+        if ((f & 2048) != 0) { factor = 1 - factor; }
+        float value = clamp(fma(b, factor, a), 0.0, 1.0) * 255.0;
+        uint channel = abs(value - floor(value) - 0.5) <= 0.00048828125 ?
+                       blend_exact(words, dst, c, f, state.flags) : uint(roundEven(value));
+        outv = (outv & ~(255u << (c * 8))) | (channel << (c * 8));
+    }
+    return outv;
+}
+
+uint fragment_value(uint index, uint regs[GPU_FRAGMENT_REGISTERS])
+{
+    return (index & 128) != 0 ? constants[index & 127] : regs[index];
+}
+
+uint run_fragment(vec4 uv, uvec2 pos, uint color, inout bool failed)
+{
+    uint regs[GPU_FRAGMENT_REGISTERS];
+    for (uint i = 0; i < state.op_count && !failed; i++) {
+        FragmentOp t = ops[i];
+        uvec4 src;
+        for (uint k = 0; k < 4; k++) {
+            src[k] = fragment_value((t.src >> (8 * k)) & 255, regs);
+        }
+        uvec4 result = uvec4(0);
+        uint n = 1;
+        if (t.op == GPU_F_HADD || t.op == GPU_F_HFMA) {
+            result.x = half_alu(t.op, t.bits, src.xyz, failed);
+        } else if (t.op == GPU_F_VARYING) {
+            failed = failed || (src.x >> 16) != 0;
+            uvec2 raw = floatBitsToUint(uv.xy);
+            n = t.bits != 0 ? 1 : 2;
+            result.xy = t.bits != 0 ? uvec2(float_to_half(raw.x) | (float_to_half(raw.y) << 16), 0) : raw;
+        } else if (t.op == GPU_F_SAMPLE || t.op == GPU_F_PRELOAD) {
+            bool preload = t.op == GPU_F_PRELOAD;
+            uint index = preload ? t.bits & 1 : 0;
+            bool f32 = (t.bits & (preload ? 2 : 1)) != 0;
+            vec2 coord = preload ? (index != 0 ? uv.zw : uv.xy) : uintBitsToFloat(src.xy);
+            result = sample_texture(state.texture[index], coord, f32, failed);
+            n = f32 ? 4 : 2;
+        } else if (t.op == GPU_F_FETCH) {
+            FragmentTexture texture = state.texture[0];
+            if (src.x >= texture.width || src.y >= texture.height || src.w != 0 ||
+                (src.z != 0xf4186800u && src.z != 0xf418600cu)) {
+                failed = true;
+                return color;
+            }
+            uint rgba = read_texel(texture, int(src.x), int(src.y));
+            for (uint c = 0; c < 4; c++) { result[c] = divide_255(float((rgba >> (8 * c)) & 255)); }
+            n = 4;
+        } else if (t.op == GPU_F_POSITION) {
+            result.x = pos.x | (pos.y << 16);
+        } else if (t.op == GPU_F_ATEST) {
+            failed = failed || src.x != 0xffffffffu;
+            continue;
+        } else if (t.op == GPU_F_EXPORT) {
+            color = fragment_color(src, t.bits != 0, color, failed);
+            continue;
+        } else {
+            result.x = scalar_alu(t.op, t.bits, src, failed);
+        }
+        for (uint k = 0; k < n; k++) { regs[t.dst + k] = result[k]; }
+    }
+    return color;
+}
+
+vec2 read_varying(uint offset, uvec2 pos, uvec2 corner, uint width)
+{
+    if (offset == 0xffffffffu) { return vec2(0); }
+    uvec2 local = pos - corner;
+    if ((offset & 0x80000000u) != 0) {
+        offset &= 0x7fffffffu;
+        return uintBitsToFloat(uvec2(varyings[offset + local.x], varyings[offset + width + local.y]));
+    }
+    uint i = offset + 2 * (local.y * width + local.x);
+    return uintBitsToFloat(uvec2(varyings[i], varyings[i + 1]));
+}
+
+uint tile_byte(uint index)
+{
+    return (tiles[index >> 2] >> ((index & 3) * 8)) & 255;
+}
+
+void main()
+{
+    bool failed = false;
+    uint hits = 0;
+    uvec2 pos = gl_GlobalInvocationID.xy;
+    uvec2 xy = pos + uvec2(draw.x, draw.y);
+    uvec2 tile = xy / 16;
+    if (pos.x < draw.width && pos.y < draw.height &&
+        (draw.tile_map == 0 || (tile_byte(tile.y * 32 + tile.x / 8) & (1 << (tile.x % 8))) != 0)) {
+        uint index = pos.y * draw.width + pos.x;
+        uint color = state.opaque != 0 ? 0 : image[index];
+        if (draw.count == 0) {
+            color = run_fragment(vec4(0), xy, color, failed);
+            hits = 1;
+        }
+        for (uint i = 0; i < draw.count && !failed; i++) {
+            Triangle t = triangles[i];
+            if (pos.x < t.minx || pos.x > t.maxx || pos.y < t.miny || pos.y > t.maxy) { continue; }
+            bool covered = true;
+            for (uint a = 0; a < 3; a++) {
+                covered = covered && t.edge[a] + t.dx[a] * int64_t(pos.x) + t.dy[a] * int64_t(pos.y) >= 0;
+            }
+            if (!covered) { continue; }
+            uvec2 corner = uvec2(t.minx, t.miny);
+            uint width = t.maxx - t.minx + 1;
+            vec2 uv = read_varying(t.vary[0], pos, corner, width);
+            vec2 uv2 = read_varying(t.vary[1], pos, corner, width);
+            color = run_fragment(vec4(uv, uv2), xy, color, failed);
+            hits++;
+        }
+        if (hits != 0 && !failed) { image[index] = color; }
+    }
+    if (hits != 0) { atomicAdd(stats[0], hits); }
+    if (failed) { atomicOr(stats[1], 1); }
+}

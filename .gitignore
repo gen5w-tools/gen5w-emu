@@ -8,3 +8,5 @@ __pycache__/
 /config-temp/
 /config.log
 /private/
+/runtime/qemu/hw/arm/gen5w-gpu-vulkan-*.spv
+/runtime/qemu/hw/arm/gen5w-gpu-vulkan-spirv.h

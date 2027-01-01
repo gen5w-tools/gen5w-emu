@@ -6,6 +6,7 @@
 #define GEN5W_TEXTURE_H
 typedef struct GPUTexture {
     uint8_t *pixels;
+    size_t pixels_cap;
     unsigned width, height, swizzle, order;
     bool nearest, unnormalized, r16f;
     unsigned wrap_s, wrap_t;
@@ -94,9 +95,12 @@ static bool gpu_texture_load_index_mode(GPUExec *e, const uint8_t *draw,
         e->unsupported_stage = "fragment-texture-bounds"; return false;
     }
     size_t size = (size_t)t->width * t->height * 4;
-    t->pixels = malloc(size);
+    if (t->pixels_cap < size) {
+        uint8_t *grown = realloc(t->pixels, size);
+        if (grown) { t->pixels = grown; t->pixels_cap = size; }
+    }
     uint8_t *row = malloc(row_bytes);
-    if (!t->pixels || !row) { free(row); return false; }
+    if (!t->pixels || t->pixels_cap < size || !row) { free(row); return false; }
     bool ok = true;
     for (unsigned y = 0; y < rows && ok; y++) {
         if (!gpu_memory(e, base + (uint64_t)y * stride, row, row_bytes, false)) { ok = false; break; }
