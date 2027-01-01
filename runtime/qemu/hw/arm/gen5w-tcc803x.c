@@ -23,6 +23,7 @@
 #include "system/address-spaces.h"
 #include "system/system.h"
 #include "system/reset.h"
+#include "system/runstate.h"
 #include "system/tcg.h"
 #include "system/block-backend.h"
 #include "target/arm/cpu.h"
@@ -854,6 +855,155 @@ static void gen5w_start_welcome(Object *obj, bool start, Error **errp)
     }
 }
 
+static void gen5w_tap_nav(Object *obj, bool tap, Error **errp)
+{
+    if (!tap) {
+        error_setg(errp, "tap-nav requires true for one NAV press and release");
+        return;
+    }
+    if (!runstate_is_running()) {
+        error_setg(errp, "tap-nav requires a running VM");
+        return;
+    }
+    gen5w_micom_tap_nav(GEN5W_MACHINE(obj)->micom, errp);
+}
+
+static DeviceState *gen5w_vehicle_micom(Object *obj, Error **errp)
+{
+    Gen5WMachineState *s = GEN5W_MACHINE(obj);
+
+    if (!s->micom) {
+        error_setg(errp, "vehicle controls require diagnostic-micom=on");
+        return NULL;
+    }
+    return s->micom;
+}
+
+static void gen5w_set_battery_soc(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    DeviceState *micom = gen5w_vehicle_micom(obj, errp);
+    uint8_t value;
+
+    if (!micom || !visit_type_uint8(v, name, &value, errp)) {
+        return;
+    }
+    gen5w_micom_set_battery_soc(micom, value, errp);
+}
+
+static void gen5w_get_battery_soc(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    DeviceState *micom = gen5w_vehicle_micom(obj, errp);
+    uint8_t value;
+
+    if (!micom) {
+        return;
+    }
+    value = gen5w_micom_battery_soc(micom);
+    visit_type_uint8(v, name, &value, errp);
+}
+
+static void gen5w_set_range_km(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    DeviceState *micom = gen5w_vehicle_micom(obj, errp);
+    uint16_t value;
+
+    if (!micom || !visit_type_uint16(v, name, &value, errp)) {
+        return;
+    }
+    gen5w_micom_set_range_km(micom, value, errp);
+}
+
+static void gen5w_get_range_km(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    DeviceState *micom = gen5w_vehicle_micom(obj, errp);
+    uint16_t value;
+
+    if (!micom) {
+        return;
+    }
+    value = gen5w_micom_range_km(micom);
+    visit_type_uint16(v, name, &value, errp);
+}
+
+static void gen5w_set_ambient_c(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    DeviceState *micom = gen5w_vehicle_micom(obj, errp);
+    int8_t value;
+
+    if (!micom || !visit_type_int8(v, name, &value, errp)) {
+        return;
+    }
+    gen5w_micom_set_ambient_c(micom, value, errp);
+}
+
+static void gen5w_get_ambient_c(Object *obj, Visitor *v, const char *name,
+                                void *opaque, Error **errp)
+{
+    DeviceState *micom = gen5w_vehicle_micom(obj, errp);
+    int8_t value;
+
+    if (!micom) {
+        return;
+    }
+    value = gen5w_micom_ambient_c(micom);
+    visit_type_int8(v, name, &value, errp);
+}
+
+static void gen5w_set_driver_temp_c(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    DeviceState *micom = gen5w_vehicle_micom(obj, errp);
+    int8_t value;
+
+    if (!micom || !visit_type_int8(v, name, &value, errp)) {
+        return;
+    }
+    gen5w_micom_set_driver_temp_c(micom, value, errp);
+}
+
+static void gen5w_get_driver_temp_c(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    DeviceState *micom = gen5w_vehicle_micom(obj, errp);
+    int8_t value;
+
+    if (!micom) {
+        return;
+    }
+    value = gen5w_micom_driver_temp_c(micom);
+    visit_type_int8(v, name, &value, errp);
+}
+
+static void gen5w_set_passenger_temp_c(Object *obj, Visitor *v, const char *name,
+                                       void *opaque, Error **errp)
+{
+    DeviceState *micom = gen5w_vehicle_micom(obj, errp);
+    int8_t value;
+
+    if (!micom || !visit_type_int8(v, name, &value, errp)) {
+        return;
+    }
+    gen5w_micom_set_passenger_temp_c(micom, value, errp);
+}
+
+static void gen5w_get_passenger_temp_c(Object *obj, Visitor *v, const char *name,
+                                       void *opaque, Error **errp)
+{
+    DeviceState *micom = gen5w_vehicle_micom(obj, errp);
+    int8_t value;
+
+    if (!micom) {
+        return;
+    }
+    value = gen5w_micom_passenger_temp_c(micom);
+    visit_type_int8(v, name, &value, errp);
+}
+
 static void gen5w_init(MachineState *machine)
 {
     Gen5WMachineState *s = GEN5W_MACHINE(machine);
@@ -985,6 +1135,18 @@ static void gen5w_init(MachineState *machine)
         sysbus_realize_and_unref(SYS_BUS_DEVICE(s->micom), &error_fatal);
         object_property_add_bool(OBJECT(s), "start-virtual-welcome",
                                  NULL, gen5w_start_welcome);
+        object_property_add_bool(OBJECT(s), "tap-nav", NULL, gen5w_tap_nav);
+        object_property_add(OBJECT(s), "battery-soc", "uint8",
+                            gen5w_get_battery_soc, gen5w_set_battery_soc, NULL, NULL);
+        object_property_add(OBJECT(s), "ev-range-km", "uint16",
+                            gen5w_get_range_km, gen5w_set_range_km, NULL, NULL);
+        object_property_add(OBJECT(s), "ambient-c", "int8",
+                            gen5w_get_ambient_c, gen5w_set_ambient_c, NULL, NULL);
+        object_property_add(OBJECT(s), "driver-temp-c", "int8",
+                            gen5w_get_driver_temp_c, gen5w_set_driver_temp_c, NULL, NULL);
+        object_property_add(OBJECT(s), "passenger-temp-c", "int8",
+                            gen5w_get_passenger_temp_c, gen5w_set_passenger_temp_c,
+                            NULL, NULL);
     }
     {
         DeviceState *gpio = qdev_new("gen5w-tcc803x-gpio");

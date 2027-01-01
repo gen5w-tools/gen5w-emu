@@ -204,6 +204,10 @@ int main(int argc, char **argv) {
                                 startup.append(read(uart) & 0xff)
                         assert bytes(startup) == expected_startup
                         assert read(uart + 0x18) & 0x10
+                        # A valid SOC query gets no synthetic reply by default.
+                        for byte in bytes.fromhex('ff8a0101019b0001ee'):
+                            write(uart, byte)
+                        assert read(uart + 0x18) & 0x10
                         # A bad checksum does not trigger the virtual cluster.
                         for byte in bytes.fromhex('ff8a010101fb0002018d'):
                             write(uart, byte)
