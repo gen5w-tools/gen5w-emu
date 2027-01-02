@@ -1,3 +1,4 @@
+#if !os(Windows)
 #if os(macOS)
 import Darwin
 #else
@@ -172,3 +173,4 @@ package enum SupervisorSocket {
         }
     }
 }
+#endif

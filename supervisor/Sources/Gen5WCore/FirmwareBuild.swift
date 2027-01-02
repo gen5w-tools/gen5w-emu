@@ -1,6 +1,9 @@
 import CFirmware
 import Foundation
 import Gen5WControl
+#if os(Windows)
+import WinSDK
+#endif
 
 public enum FirmwareBuild {
     static let chunkSize = 16_777_088
@@ -101,7 +104,18 @@ public enum FirmwareBuild {
         init(_ folder: URL, skipMaps: Bool) throws {
             let fm = FileManager.default
             func files(_ dir: URL) throws -> [URL] {
-                try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey])
+                #if os(Windows)
+                return try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+                #else
+                return try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey])
+                #endif
+            }
+            func isDirectory(_ dir: URL) -> Bool {
+                #if os(Windows)
+                return FirmwareBuild.isWindowsDirectory(dir)
+                #else
+                return (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                #endif
             }
             func candidates(_ files: [URL]) -> [URL] {
                 files.filter { $0.lastPathComponent.hasPrefix("new_system_package_") && $0.pathExtension == "tar" }
@@ -109,7 +123,7 @@ public enum FirmwareBuild {
             let direct = try files(folder)
             var packages = candidates(direct)
             if packages.isEmpty {
-                for dir in direct where (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                for dir in direct where isDirectory(dir) {
                     packages += candidates(try files(dir))
                 }
             }
@@ -144,11 +158,17 @@ public enum FirmwareBuild {
         }
 
         static func fileSize(_ url: URL) throws -> Int {
+            #if os(Windows)
+            let values = try FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
+            let regular = values[.type] as? FileAttributeType == .typeRegular
+            let count = (values[.size] as? NSNumber).flatMap { Int(exactly: $0.uint64Value) }
+            #else
             let values = try url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            guard values.isRegularFile == true, let size = values.fileSize else {
-                throw Failure("Expected a regular file at \(url.path).")
-            }
-            return size
+            let regular = values.isRegularFile == true
+            let count = values.fileSize
+            #endif
+            guard regular, let count else { throw Failure("Expected a regular file at \(url.path).") }
+            return count
         }
     }
 
@@ -226,7 +246,9 @@ public enum FirmwareBuild {
         }
 
         let root = MicomCompanion.bundleDirectory(bundle)
+        #if !os(Windows)
         let fm = FileManager.default
+        #endif
         let archive = try FirmwareArchive(system)
         while let entry = try archive.next() {
             let path = entry.name.hasPrefix("./") ? String(entry.name.dropFirst(2)) : entry.name
@@ -244,8 +266,17 @@ public enum FirmwareBuild {
             }
             let flash = try MicomCompanion.packFlash(plaintext)
             let variant = String(path.dropFirst("enc_micom/".count).dropLast(memberName.count + 1))
+            #if os(Windows)
+            try FirmwareArchive.ensureWindowsDirectory(at: root)
+            var directory = root
+            for part in variant.split(separator: "/") {
+                directory = directory.appendingPathComponent(String(part), isDirectory: true)
+                try FirmwareArchive.ensureWindowsDirectory(at: directory)
+            }
+            #else
             let directory = root.appendingPathComponent(variant, isDirectory: true)
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            #endif
             try flash.write(to: directory.appendingPathComponent("flash.bin"), options: .withoutOverwriting)
 
             if path == defaultMember {
@@ -282,8 +313,15 @@ public enum FirmwareBuild {
                                           available: Int? = nil) throws -> DestinationSpace {
         let fm = FileManager.default
         let parent = output.deletingLastPathComponent()
-        guard try parent.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true,
-              fm.isWritableFile(atPath: parent.path) else {
+        #if os(Windows)
+        guard HostTools.isWindowsDrivePath(HostTools.path(output)) else {
+            throw Failure("Choose a destination on a local Windows drive.")
+        }
+        let directory = isWindowsDirectory(parent)
+        #else
+        let directory = try parent.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
+        #endif
+        guard directory, fm.isWritableFile(atPath: parent.path) else {
             throw Failure("Choose a writable destination folder.")
         }
         try validateDestination(output)
@@ -305,13 +343,29 @@ public enum FirmwareBuild {
         let measured: Int
         if let available {
             measured = available
-        } else if let size = try fm.attributesOfFileSystem(forPath: parent.path)[.systemFreeSize] as? NSNumber {
-            measured = size.intValue
         } else {
-            throw Failure("Could not determine free space in the destination folder.")
+            #if os(Windows)
+            var free = ULARGE_INTEGER()
+            guard HostTools.withWindowsPath(parent, { GetDiskFreeSpaceExW($0, &free, nil, nil) }) else {
+                throw Failure("Could not determine free space in the destination folder (Win32 \(GetLastError())).")
+            }
+            measured = Int(clamping: free.QuadPart)
+            #else
+            guard let size = try fm.attributesOfFileSystem(forPath: parent.path)[.systemFreeSize] as? NSNumber else {
+                throw Failure("Could not determine free space in the destination folder.")
+            }
+            measured = size.intValue
+            #endif
         }
         return DestinationSpace(available: measured, required: required)
     }
+
+    #if os(Windows)
+    private static func isWindowsDirectory(_ url: URL) -> Bool {
+        var directory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) && directory.boolValue
+    }
+    #endif
 
     public enum BootChain: Sendable {
         case zeroKey
@@ -361,7 +415,17 @@ public enum FirmwareBuild {
         let fm = FileManager.default
         let parent = output.deletingLastPathComponent()
         let work = parent.appendingPathComponent(".gen5w-build-\(UUID().uuidString)", isDirectory: true)
+        #if os(Windows)
+        try HostTools.withPrivateSecurity(directory: true) { attributes in
+            try HostTools.withWindowsPath(work) {
+                guard CreateDirectoryW($0, attributes) else {
+                    throw Failure("Could not create a private firmware staging folder (Win32 \(GetLastError())).")
+                }
+            }
+        }
+        #else
         try fm.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        #endif
         defer { try? fm.removeItem(at: work) }
         let bundle = work.appendingPathComponent("image", isDirectory: true)
         try fm.createDirectory(at: bundle, withIntermediateDirectories: false)
@@ -375,7 +439,7 @@ public enum FirmwareBuild {
             let size = try Update.fileSize(source)
             guard size > 0, size <= capacity else { throw Failure("Payload exceeds its partition.") }
             let target = MachineImage.imageOptions(card, format: "qcow2", offset: offset, count: capacity)
-            _ = try MachineImage.run(qemu, ["convert", "-n", "-f", "raw", "--target-image-opts", source.path, target])
+            _ = try MachineImage.run(qemu, ["convert", "-n", "-f", "raw", "--target-image-opts", HostTools.path(source), target])
         }
         func installPartition(_ name: String) throws {
             let part = try partition(name)
@@ -393,7 +457,7 @@ public enum FirmwareBuild {
             try fm.removeItem(at: payload)
         }
 
-        _ = try MachineImage.run(qemu, ["create", "-f", "qcow2", card.path, String(user + disk.size)])
+        _ = try MachineImage.run(qemu, ["create", "-f", "qcow2", HostTools.path(card), String(user + disk.size)])
         for (offset, data) in [(0, disk.primary), (disk.size - disk.backup.count, disk.backup)] {
             try data.write(to: payload)
             try install(user + offset, data.count)
@@ -481,9 +545,15 @@ public enum FirmwareBuild {
             try fm.removeItem(at: voice)
         }
         try populate("navi") { budget in
+            #if os(Windows)
+            // Match the Windows supervisor's /storage/navi/navi layout.
+            let navigation = tree.appendingPathComponent("navi", isDirectory: true)
+            #else
+            let navigation = tree
+            #endif
             for path in update.navigation {
                 progress("Importing \(path.lastPathComponent)")
-                try FirmwareArchive(path).unpack(into: tree, prefix: "navi_backup", budget: &budget)
+                try FirmwareArchive(path).unpack(into: navigation, prefix: "navi_backup", budget: &budget)
             }
         }
         for name in ["data", "cache", "upgrade", "navi2", "oem_data", "log",
@@ -491,14 +561,24 @@ public enum FirmwareBuild {
             try filesystem(name)
         }
         progress("Checking the completed disk…")
-        _ = try MachineImage.run(qemu, ["check", "-f", "qcow2", card.path])
+        _ = try MachineImage.run(qemu, ["check", "-f", "qcow2", HostTools.path(card)])
         try validateDestination(output)
+        #if os(Windows)
+        try HostTools.publish(bundle, to: output)
+        #else
         try fm.moveItem(at: bundle, to: output)
+        #endif
     }
 
     private static func validateDestination(_ output: URL) throws {
+        #if os(Windows)
+        // GetFileAttributesW also sees a symlink whose target is missing.
+        let occupied = HostTools.withWindowsPath(output) { GetFileAttributesW($0) != INVALID_FILE_ATTRIBUTES }
+        #else
         let fm = FileManager.default
-        if fm.fileExists(atPath: output.path) || (try? fm.destinationOfSymbolicLink(atPath: output.path)) != nil {
+        let occupied = fm.fileExists(atPath: output.path) || (try? fm.destinationOfSymbolicLink(atPath: output.path)) != nil
+        #endif
+        if occupied {
             throw Failure("An item named \(output.lastPathComponent) already exists. Choose another name or folder.")
         }
     }

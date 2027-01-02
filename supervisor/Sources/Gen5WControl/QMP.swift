@@ -1,3 +1,4 @@
+#if !os(Windows)
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -64,9 +65,7 @@ public final class QMPClient {
                     throw Failure("QMP connection failed")
                 }
             }
-            let greeting = try receive()
-            guard greeting["QMP"] is [String: Any] else { throw Failure("invalid QMP greeting") }
-            _ = try command("qmp_capabilities")
+            try negotiate()
         } catch {
             close(fd)
             fd = -1
@@ -75,10 +74,6 @@ public final class QMPClient {
     }
 
     deinit { if fd >= 0 { close(fd) } }
-
-    public func setTimeout(_ timeout: TimeInterval) {
-        deadline = ProcessInfo.processInfo.systemUptime + timeout
-    }
 
     private func ready(_ events: Int16) throws {
         while true {
@@ -95,6 +90,38 @@ public final class QMPClient {
         }
     }
 
+    private func readChunk(_ bytes: UnsafeMutableRawBufferPointer) throws -> Int {
+        while true {
+            try ready(Int16(POLLIN))
+            let count = read(fd, bytes.baseAddress, bytes.count)
+            if count < 0 && [EINTR, EAGAIN].contains(errno) { continue }
+            return count
+        }
+    }
+
+    private func writeChunk(_ bytes: UnsafeRawBufferPointer) throws -> Int {
+        while true {
+            try ready(Int16(POLLOUT))
+#if canImport(Darwin)
+            let count = send(fd, bytes.baseAddress, bytes.count, 0)
+#else
+            let count = send(fd, bytes.baseAddress, bytes.count, Int32(MSG_NOSIGNAL))
+#endif
+            if count < 0 && [EINTR, EAGAIN].contains(errno) { continue }
+            return count
+        }
+    }
+
+    private func negotiate() throws {
+        let greeting = try receive()
+        guard greeting["QMP"] is [String: Any] else { throw Failure("invalid QMP greeting") }
+        _ = try command("qmp_capabilities")
+    }
+
+    public func setTimeout(_ timeout: TimeInterval) {
+        deadline = ProcessInfo.processInfo.systemUptime + timeout
+    }
+
     private func receive() throws -> [String: Any] {
         while true {
             if let newline = buffered.firstIndex(of: 10) {
@@ -105,10 +132,8 @@ public final class QMPClient {
                 }
                 return object
             }
-            try ready(Int16(POLLIN))
             var bytes = [UInt8](repeating: 0, count: 4096)
-            let count = read(fd, &bytes, bytes.count)
-            if count < 0 && [EINTR, EAGAIN].contains(errno) { continue }
+            let count = try bytes.withUnsafeMutableBytes { try readChunk($0) }
             guard count > 0 else { throw Failure("QMP closed before command acknowledgement") }
             buffered.append(contentsOf: bytes.prefix(count))
             guard buffered.count <= frameLimit else { throw Failure("QMP response exceeds size limit") }
@@ -130,15 +155,9 @@ public final class QMPClient {
         let message = try JSONSerialization.data(withJSONObject: request) + Data([10])
         var offset = 0
         while offset < message.count {
-            try ready(Int16(POLLOUT))
-            let count = message.withUnsafeBytes { bytes in
-#if canImport(Darwin)
-                send(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset, 0)
-#else
-                send(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset, Int32(MSG_NOSIGNAL))
-#endif
+            let count = try message.withUnsafeBytes { bytes in
+                try writeChunk(UnsafeRawBufferPointer(rebasing: bytes[offset...]))
             }
-            if count < 0 && [EINTR, EAGAIN].contains(errno) { continue }
             guard count > 0 else { throw Failure("QMP write failed") }
             offset += count
         }
@@ -173,6 +192,7 @@ public final class QMPClient {
         }
     }
 }
+#endif
 
 public struct Failure: Error, CustomStringConvertible {
     public let description: String

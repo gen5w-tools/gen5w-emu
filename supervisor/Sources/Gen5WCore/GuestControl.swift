@@ -6,12 +6,14 @@ public struct USBADBSocket: Sendable {
     public let connected: Bool
 
     public init?(filename: String) {
-        let prefix = "tcp:127.0.0.1:"
         let disconnected = filename.hasPrefix("disconnected:")
         let socket = disconnected ? filename.dropFirst("disconnected:".count) : filename[...]
-        guard socket.hasPrefix(prefix),
-              let number = socket.dropFirst(prefix.count).split(separator: ",").first,
-              let port = UInt16(number), port != 0 else { return nil }
+        let endpoint = socket.hasPrefix("tcp:") ? socket.dropFirst("tcp:".count) : socket
+        let address = endpoint.prefix { $0 != "," }
+        let fields = address.split(separator: ":", omittingEmptySubsequences: false)
+        guard fields.count == 2, fields[0] == "127.0.0.1" || fields[0] == "localhost",
+              fields[1].utf8.allSatisfy({ (48...57).contains($0) }),
+              let port = UInt16(fields[1]), port != 0 else { return nil }
         self.port = port
         connected = !disconnected
     }
@@ -56,6 +58,18 @@ public enum GuestControl {
     public static func indexedChardevID(_ index: Int) -> String { "\(passthroughChardevPrefix)\(index)-ch" }
     public static func indexedDeviceID(_ index: Int) -> String { "\(passthroughIDPrefix)\(index)" }
 
+    public static func setWake(_ enabled: Bool, state: URL) throws {
+        // The MICOM SPI switch word uses bit 10 for wake and bit 6 for reverse.
+        try JSONEncoder().encode(["switches": enabled ? 0x01fc_1c00 : 0x01fc_1800]).write(to: state, options: .atomic)
+    }
+
+    public static func validateSnapshotName(_ tag: String) throws {
+        guard (1...255).contains(tag.utf8.count), !tag.utf8.contains(0) else {
+            throw Failure("Snapshot name must be 1–255 UTF-8 bytes.")
+        }
+    }
+
+    #if !os(Windows)
     private static let folderDriver = "gen5w-folder"
     private static let folderTimeout: TimeInterval = 600
 
@@ -82,11 +96,6 @@ public enum GuestControl {
         return socket
     }
 
-    public static func setWake(_ enabled: Bool, state: URL) throws {
-        // The MICOM SPI switch word uses bit 10 for wake and bit 6 for reverse.
-        try JSONEncoder().encode(["switches": enabled ? 0x01fc_1c00 : 0x01fc_1800]).write(to: state, options: .atomic)
-    }
-
     public static func touch(_ qmp: QMPClient, x: Double, y: Double, down: Bool, timeout: TimeInterval? = nil) throws {
         guard (0...1).contains(x), (0...1).contains(y) else { throw Failure("Touch coordinates must be between 0 and 1.") }
         let events: [[String: Any]] = [
@@ -102,12 +111,6 @@ public enum GuestControl {
             throw Failure("Invalid QEMU block node response.")
         }
         return nodes
-    }
-
-    public static func validateSnapshotName(_ tag: String) throws {
-        guard (1...255).contains(tag.utf8.count), !tag.utf8.contains(0) else {
-            throw Failure("Snapshot name must be 1–255 UTF-8 bytes.")
-        }
     }
 
     public static func snapshot(_ qmp: QMPClient, tag: String, restore: Bool,
@@ -311,4 +314,5 @@ public enum GuestControl {
             _ = try qmp.command("chardev-remove", arguments: ["id": chardevID])
         }
     }
+    #endif
 }

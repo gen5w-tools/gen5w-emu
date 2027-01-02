@@ -303,8 +303,10 @@ import Testing
         let aes = try Data(contentsOf: classDirectory.appendingPathComponent("enckey.bin"))
         #expect(aes.count == 16)
         aesKeys.insert(aes)
+        #if !os(Windows)
         let attributes = try FileManager.default.attributesOfItem(atPath: classDirectory.appendingPathComponent("enckey.bin").path)
         #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+        #endif
     }
     #expect(aesKeys.count == TCSBKeyset.classes.count)
     #expect(FileManager.default.fileExists(atPath: directory.appendingPathComponent("tcsb-keyset.json").path))

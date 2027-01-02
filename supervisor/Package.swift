@@ -20,6 +20,23 @@ func commandOutput(_ arguments: [String]) -> String? {
     return result.trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
+#if os(Windows)
+let environment = ProcessInfo.processInfo.environment
+// Both the developer bridge and release use the dynamic x64-windows import libraries.
+let vcpkgRoot = environment["VCPKG_INSTALLED_DIR"] ?? environment["VCPKG_ROOT"].map { "\($0)/installed" }
+let vcpkgTriplet = vcpkgRoot.map { "\($0)/x64-windows" }
+let firmwareCFlags = vcpkgTriplet.map { ["-I\($0)/include"] } ?? []
+let firmwareLinkerFlags = vcpkgTriplet.map { ["-L\($0)/lib"] } ?? []
+let usbDependencies: [Target.Dependency] = []
+let coreExcludes = ["USBHostPassthrough.swift"]
+let coreTestExcludes = ["USBPassthroughTests.swift"]
+#else
+let firmwareCFlags: [String] = []
+let firmwareLinkerFlags: [String] = []
+let usbDependencies: [Target.Dependency] = ["CUSBRedir"]
+let coreExcludes: [String] = []
+let coreTestExcludes: [String] = []
+
 let usbCFlags: [String]
 let usbLinkerFlags: [String]
 #if os(macOS)
@@ -40,6 +57,11 @@ if let includes = commandOutput(["pkg-config", "--cflags-only-I"] + usbPackages)
 usbCFlags = []
 usbLinkerFlags = []
 #endif
+#endif
+
+let firmwareSwiftSettings: [SwiftSetting] = [
+    .unsafeFlags(firmwareCFlags.flatMap { ["-Xcc", $0] }, .when(platforms: [.windows])),
+]
 
 var products: [Product] = [.library(name: "Gen5WCore", targets: ["Gen5WCore"])]
 var dependencies: [Package.Dependency] = [
@@ -47,10 +69,30 @@ var dependencies: [Package.Dependency] = [
 ]
 var targets: [Target] = [
     .target(name: "Gen5WControl"),
-    .target(name: "CFirmware", linkerSettings: [
+    .target(name: "CFirmware", cSettings: [
+        .unsafeFlags(firmwareCFlags, .when(platforms: [.windows])),
+    ], linkerSettings: [
+        .unsafeFlags(firmwareLinkerFlags, .when(platforms: [.windows])),
         .linkedLibrary("archive"),
         .linkedLibrary("crypto", .when(platforms: [.linux])),
+        .linkedLibrary("libcrypto", .when(platforms: [.windows])),
     ]),
+    .target(name: "Gen5WCore", dependencies: [
+        "Gen5WControl", "CFirmware",
+        .product(name: "Crypto", package: "swift-crypto"),
+        .product(name: "CryptoExtras", package: "swift-crypto"),
+    ] + usbDependencies, exclude: coreExcludes, swiftSettings: firmwareSwiftSettings, linkerSettings: [
+        .linkedLibrary("Advapi32", .when(platforms: [.windows])),
+    ]),
+    .testTarget(name: "Gen5WCoreTests", dependencies: ["Gen5WCore", "Gen5WControl"], exclude: coreTestExcludes,
+                swiftSettings: firmwareSwiftSettings + [
+                    // SwiftPM only forwards -I flags to synthesized test targets.
+                    .unsafeFlags(firmwareCFlags, .when(platforms: [.windows])),
+                ]),
+]
+
+#if !os(Windows)
+targets += [
     .target(name: "CUSBRedir", cSettings: [
         .unsafeFlags(usbCFlags, .when(platforms: [.macOS])),
         .unsafeFlags(["-I/usr/include/libusb-1.0"], .when(platforms: [.linux])),
@@ -60,14 +102,9 @@ var targets: [Target] = [
         .linkedLibrary("usb-1.0"),
         .unsafeFlags(usbLinkerFlags, .when(platforms: [.macOS])),
     ]),
-    .target(name: "Gen5WCore", dependencies: [
-        "Gen5WControl", "CFirmware", "CUSBRedir",
-        .product(name: "Crypto", package: "swift-crypto"),
-        .product(name: "CryptoExtras", package: "swift-crypto"),
-    ]),
     .target(name: "Gen5WRemote", dependencies: ["Gen5WControl", "Gen5WCore", .product(name: "Crypto", package: "swift-crypto")]),
-    .testTarget(name: "Gen5WCoreTests", dependencies: ["Gen5WCore", "Gen5WControl"]),
 ]
+#endif
 
 #if os(macOS)
 products += [
@@ -96,6 +133,10 @@ targets += [
     .target(name: "CLinux"),
     .executableTarget(name: "Gen5WLinux", dependencies: ["CLinux", "Gen5WControl", "Gen5WCore", "Gen5WRemote", "Yams"]),
 ]
+#elseif os(Windows)
+products.append(.executable(name: "Gen5WWindowsCore", targets: ["Gen5WWindowsCore"]))
+targets.append(.executableTarget(name: "Gen5WWindowsCore", dependencies: ["Gen5WCore", "Gen5WControl"],
+                                 path: "Sources/Gen5WWindowsCore", swiftSettings: firmwareSwiftSettings))
 #endif
 
 let package = Package(name: "Gen5W", platforms: [.macOS(.v13)],

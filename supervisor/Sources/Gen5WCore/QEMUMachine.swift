@@ -222,6 +222,28 @@ public struct QEMUMachine: Sendable {
                           vnc: String? = nil, inputQMP: String? = nil, adb: Bool,
                           debugger: Bool, paused: Bool, restore: String? = nil,
                           passthrough: [LaunchPassthrough] = []) -> [String] {
+        launchArguments(rom: rom, otp: otp, bootSize: bootSize, overlay: overlay, control: control,
+                        logs: logs, micomOutput: micomOutput, vnc: vnc, inputQMP: inputQMP, adb: adb,
+                        debugger: debugger, paused: paused, restore: restore, passthrough: passthrough)
+    }
+
+    public static func windowsArguments(rom: URL, otp: URL, overlay: URL, logs: URL,
+                                        audio: Bool = false, ev6: Bool = false,
+                                        gps: GPSConfiguration = GPSConfiguration(), adb: Bool = false) -> [String] {
+        let machine = Self(cpus: 4, consoleGPIO: "high", displayStrap: true, micom: true,
+                           firmwareMicom: false, engineType: 1, pauseTZC: false, copyOnRead: true,
+                           audioPath: audio ? .internal : .off, audioBackend: "sdl", gps: gps,
+                           micomVehicleCode: ev6 ? 204 : 0xbd, micomCountryCode: ev6 ? 1 : 0x06)
+        return machine.launchArguments(rom: rom, otp: otp, overlay: overlay, control: nil, logs: logs, adb: adb)
+    }
+
+    private func launchArguments(rom: URL, otp: URL, bootSize: Int = MachineImage.bootAreaSize,
+                                 overlay: URL, control: URL?, logs: URL, micomOutput: URL? = nil,
+                                 vnc: String? = nil, inputQMP: String? = nil, adb: Bool,
+                                 debugger: Bool = false, paused: Bool = false, restore: String? = nil,
+                                 passthrough: [LaunchPassthrough] = []) -> [String] {
+        // The Windows launcher owns the QMP pipes, not a Unix socket.
+        let windows = control == nil
         let option = Self.option
         func onOff(_ value: Bool) -> String { value ? "on" : "off" }
         var machine = [
@@ -239,6 +261,7 @@ public struct QEMUMachine: Sendable {
                 "audio-inputs=\(audioInputs.mask)", "audio-audiodev=gen5w-audio",
             ]
         }
+        if windows && audioPath == .off { machine.append("audio-path=off") }
         if microphoneSource != nil { machine.append("microphone-audiodev=gen5w-microphone") }
         if audioPath != .off || microphoneSource != nil { machine.append("audio-rate=\(audioRate)") }
         switch rearCamera.source {
@@ -262,18 +285,19 @@ public struct QEMUMachine: Sendable {
             machine.append("board-adc-\(strap)=\(sample)")
         }
         if adb { machine.append("usb-adb-chardev=gen5w-adb") }
+        let qmp = control.map { "unix:\($0.appendingPathComponent("qmp").path),server=on,wait=off" } ?? "stdio"
         var args = [
             "-M", machine.joined(separator: ","), "-smp", String(cpus + 2), "-m", "4G",
-            "-accel", "tcg,thread=multi", "-nodefaults", "-nic", "none", "-display", "none", "-monitor", "none",
-            "-qmp", "unix:\(control.appendingPathComponent("qmp").path),server=on,wait=off",
+            "-accel", windows ? "tcg,thread=multi,tb-size=512" : "tcg,thread=multi", "-nodefaults", "-nic", "none",
+            "-display", windows ? "sdl,gl=off,show-cursor=on" : "none", "-monitor", "none", "-qmp", qmp,
             "-global", "emmc.gen5w-partition-writes=on",
             "-drive", "if=none,id=gen5w-enumeration,node-name=\(Self.emmc),format=qcow2"
                 + (copyOnRead ? ",copy-on-read=on" : "") + ",file=\(option(overlay.path))",
         ]
         let pulseOption = pulseServer.map { ",server=\(option($0))" } ?? ""
         if audioPath != .off {
-            let server = audioBackend == "pa" ? pulseOption : ""
-            args += ["-audiodev", "\(option(audioBackend)),id=gen5w-audio\(server)"]
+            let options = windows ? ",in.voices=0" : (audioBackend == "pa" ? pulseOption : "")
+            args += ["-audiodev", "\(option(audioBackend)),id=gen5w-audio\(options)"]
         }
         if let source = microphoneSource {
             let coreAudio = audioBackend == "coreaudio"
@@ -289,13 +313,14 @@ public struct QEMUMachine: Sendable {
         if adb {
             args += ["-chardev", "socket,id=gen5w-adb,host=127.0.0.1,port=0,server=on,wait=off,nodelay=on"]
         }
-        if firmwareMicom {
+        if firmwareMicom, let micomOutput {
             args += [
                 "-chardev", "stdio,id=micom,signal=off,logfile=\(option(logs.appendingPathComponent("uart2.log").path))",
                 "-chardev", "file,id=micom-gpio,path=\(option(micomOutput.appendingPathComponent("ap-request.gpio").path))",
                 "-global", "gen5w-tcc803x-micom-bsp-test.gpio-chardev=micom-gpio",
             ]
         } else if micom {
+            if windows { args += ["-global", "gen5w-tcc803x-micom-bsp-test.vehicle-peer=on"] }
             if let engineType {
                 args += ["-global", "gen5w-tcc803x-micom-bsp-test.engine-type=\(engineType)"]
             }
@@ -311,14 +336,19 @@ public struct QEMUMachine: Sendable {
                 let uart = "uart\(index)"
                 // Keep the desktop chardev IDs used by existing save states.
                 let id = inputQMP == nil ? uart : (index == 0 ? "ap-console" : "r5-console")
-                let logfile = logs.appendingPathComponent("\(uart).log").path
-                args += ["-chardev", "socket,id=\(id),path=\(control.appendingPathComponent(uart).path),server=on,wait=off,logfile=\(option(logfile))",
-                         "-serial", "chardev:\(id)"]
+                let logfile = option(logs.appendingPathComponent("\(uart).log").path)
+                let backend: String
+                if let control {
+                    backend = "socket,id=\(id),path=\(control.appendingPathComponent(uart).path),server=on,wait=off,logfile=\(logfile)"
+                } else {
+                    backend = "file,id=\(id),path=\(logfile)"
+                }
+                args += ["-chardev", backend, "-serial", "chardev:\(id)"]
             } else {
                 args += ["-serial", index == 2 && firmwareMicom ? "chardev:micom" : "null"]
             }
         }
-        if debugger { args += ["-gdb", "unix:\(control.appendingPathComponent("gdb").path),server=on,wait=off"] }
+        if debugger, let control { args += ["-gdb", "unix:\(control.appendingPathComponent("gdb").path),server=on,wait=off"] }
         if paused { args.append("-S") }
         if let restore { args += ["-loadvm", restore] }
         for device in passthrough {

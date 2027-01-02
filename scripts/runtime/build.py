@@ -30,18 +30,21 @@ from apply_uart_tx_watch import apply as apply_uart_tx_watch
 from apply_uart_tx_fifo import apply as apply_uart_tx_fifo
 from apply_dwc2_gadget import apply as apply_dwc2_gadget
 from apply_coreaudio_input import apply as apply_coreaudio_input
+from windows import configure_command, executable_targets, meson_command, prepare_source
 from apply_folder_usb import apply as apply_folder_usb
 
 REPO = Path(__file__).resolve().parents[2]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('root', type=Path)
-parser.add_argument('--cc', default=shutil.which('clang') or 'cc')
-parser.add_argument('--cxx', default=shutil.which('clang++') or 'c++')
+parser.add_argument('--cc', default='clang' if sys.platform == 'win32' else shutil.which('clang') or 'cc')
+parser.add_argument('--cxx', default='clang++' if sys.platform == 'win32' else shutil.which('clang++') or 'c++')
 parser.add_argument('--jobs', type=int, default=4)
 parser.add_argument('--vnc', action=argparse.BooleanOptionalAction, default=True)
 args = parser.parse_args()
 root = args.root.resolve()
 src = root / 'source'
+if sys.platform == 'win32':
+    prepare_source(src)
 # macOS stores chmod metadata as AppleDouble on exFAT; Meson mistakes these
 # sidecars for real wrap descriptors. Remove only generated wrap sidecars.
 for sidecar in (src / 'subprojects').glob('._*.wrap'):
@@ -328,8 +331,8 @@ build.mkdir(exist_ok=True)
 # Never embed the builder's $HOME (username) or checkout locations in QEMU
 # binaries. __FILE__ and DWARF AT_comp_dir would otherwise record them.
 # These maps apply to every future configure + ninja invocation.
-_home = str(Path.home())
-_repo = str(REPO)
+_home = Path.home().as_posix()
+_repo = REPO.as_posix()
 _path_maps = [
     f'-ffile-prefix-map={_home}=~',
     f'-ffile-prefix-map={_repo}=/gen5w-emu',
@@ -346,19 +349,21 @@ for _var in ('CFLAGS', 'CXXFLAGS', 'OBJCFLAGS', 'OBJCXXFLAGS'):
 _rust_existing = os.environ.get('RUSTFLAGS', '')
 os.environ['RUSTFLAGS'] = ((_rust_existing + ' ') if _rust_existing else '') + \
     f'--remap-path-prefix={_home}=~ --remap-path-prefix={_repo}=/gen5w-emu'
-argv = [str(src / 'configure'), '--target-list=aarch64-softmmu', '--without-default-features',
+argv = configure_command(src, ['--target-list=aarch64-softmmu', '--without-default-features',
         '--without-default-devices', '--with-devices-aarch64=gen5w', '--enable-tcg', '--enable-fdt', '--enable-pixman',
         '--enable-vnc' if args.vnc else '--disable-vnc',
         '--disable-docs', '--enable-tools', '--enable-vvfat', '--disable-user', '--disable-guest-agent',
         '--disable-install-blobs', '--disable-containers', '--disable-debug-info',
-        f'--cc={args.cc}', f'--cxx={args.cxx}']
-if not (build / 'build.ninja').exists():
+        f'--cc={args.cc}', f'--cxx={args.cxx}'])
+if not (build / 'build.ninja').exists() or not (build / 'meson-private/coredata.dat').exists():
     with (root / 'configure.log').open('w') as log:
         subprocess.run(argv, cwd=build, stdout=log, stderr=subprocess.STDOUT, check=True)
 options = {item['name']: item['value'] for item in
            json.loads((build/'meson-info/intro-buildoptions.json').read_text())}
 features = {name: 'enabled' for name in ('pixman', 'tools', 'vvfat', 'usb_redir')}
-if sys.platform == 'darwin':
+if sys.platform == 'win32':
+    features['sdl'] = 'enabled'
+elif sys.platform == 'darwin':
     features['coreaudio'] = 'enabled'
 elif sys.platform.startswith('linux') and shutil.which('pkg-config') and subprocess.run(
         ['pkg-config', '--exists', 'libpulse'], check=False).returncode == 0:
@@ -367,14 +372,29 @@ elif sys.platform.startswith('linux') and shutil.which('pkg-config') and subproc
 features['vnc'] = 'enabled' if args.vnc else 'disabled'
 updates = [f'-D{name}={value}' for name, value in features.items() if options[name] != value]
 if updates:
-    subprocess.run([str(build/'pyvenv/bin/meson'), 'configure', str(build), *updates], check=True)
-subprocess.run(['ninja', '-C', str(build), '-j', str(args.jobs), 'qemu-system-aarch64'], check=True)
-subprocess.run(['ninja', '-C', str(build), '-j', str(args.jobs), 'qemu-img', 'qemu-io'], check=True)
-binary = build / 'qemu-system-aarch64'
-subprocess.run([sys.executable, str(REPO / 'runtime/bootstub/build.py'),
-                str(build / 'bootrom_r5.bin'),
-                '--target-dir', str(root / 'cargo-bootstub'),
-                '--manifest', str(build / 'bootstub-manifest.json')], check=True)
+    subprocess.run([*meson_command(build), 'configure', str(build), *updates], check=True)
+targets = executable_targets()
+subprocess.run(['ninja', '-C', str(build), '-j', str(args.jobs), *targets], check=True)
+binary = build / targets[0]
+bootstub = REPO / 'runtime/bootstub'
+bootstub_target = root / 'cargo-bootstub'
+bootstub_env = None
+if sys.platform == 'win32':
+    import tomllib
+    # Cargo's environment flags replace the R5 linker flags from config.toml.
+    config = tomllib.loads((bootstub / '.cargo/config.toml').read_text())
+    bootstub_env = os.environ.copy()
+    encoded = bootstub_env.get('CARGO_ENCODED_RUSTFLAGS')
+    if encoded is None:
+        flags = bootstub_env['RUSTFLAGS'].split()
+    else:
+        flags = encoded.split('\x1f') if encoded else []
+    target = config['build']['target']
+    bootstub_env['CARGO_ENCODED_RUSTFLAGS'] = '\x1f'.join(
+        flags + config['target'][target]['rustflags'])
+subprocess.run([sys.executable, str(bootstub / 'build.py'),
+                str(build / 'bootrom_r5.bin'), '--target-dir', str(bootstub_target),
+                '--manifest', str(build / 'bootstub-manifest.json')], env=bootstub_env, check=True)
 bootstub_receipt = json.loads((build / 'bootstub-manifest.json').read_text())
 def _redact_path(value: str) -> str:
     # The manifest ships inside the app; keep configure reproducible without
@@ -457,5 +477,8 @@ manifest = {'owned_sources_sha256': {p.name: hashlib.sha256(p.read_bytes()).hexd
             'ehci_upstream_sha256': {p: hashlib.sha256((src / p).read_bytes()).hexdigest()
                                      for p in ['hw/usb/hcd-ehci.c', 'hw/usb/hcd-ehci-sysbus.c', 'hw/usb/hcd-ehci.h']},
             'compiler': subprocess.check_output([args.cc, '--version'], text=True)}
+if sys.platform == 'win32':
+    manifest['windows_manifest_sha256'] = hashlib.sha256(
+        (REPO / 'scripts/runtime/windows.manifest').read_bytes()).hexdigest()
 (root / 'build-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
 print(binary)

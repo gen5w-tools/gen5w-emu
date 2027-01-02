@@ -4,7 +4,7 @@ A QEMU-based emulator for Hyundai/Mobis Gen5W head units built around the
 Telechips TCC803x. The current board profile runs the stock R5 boot chain, LK, Linux, and Android without
 replacing guest kernel or Android userspace.
 
-Project includes QEMU machine, a native macOS app, a Linux supervisor, and firmware-backed MICOM emulation.
+Project includes QEMU machine, a native macOS app, a Linux supervisor, a Windows launcher, and firmware-backed MICOM emulation.
 
 ## Capabilities
 
@@ -29,6 +29,7 @@ process.
 | --- | --- |
 | macOS | To run: Apple Silicon, macOS 13 or later. To build: Swift/Xcode command-line tools, Rust 1.91 or later. |
 | Linux | To run: AArch64 or x86-64. To build: Swift 6.2 or later, Rust 1.91 or later. |
+| Windows | To run the portable preview: x86-64 Windows 10 (1903+) or Windows 11. No separate Python, Swift, or WSL installation. See the [Windows guide](supervisor/windows/README.md#build-from-source-on-windows) for developer requirements. |
 
 Firmware, update packages, encryption keys, and proprietary OEM R5 boot ROMs are
 not included. The default Rust boot stub supports ordinary non-secure images;
@@ -76,6 +77,44 @@ VM configuration, snapshots, USB, and native testing.
 
 On macOS, `supervisor/linux/docker.sh` can build and test the native Linux stack
 and export its binaries. Do not use that file on Linux. Unless you have reasons to.
+
+## Build and run on Windows
+
+Windows support is an unshipped preview. To try a locally built package,
+extract the entire `Gen5W-windows-x64.zip`, then double-click
+`Gen5W/Gen5W.exe` in the extracted folder. Keep the files together. No separate
+Python, Swift, or WSL installation is needed to run the ZIP. Developers can
+follow the [Windows build and packaging instructions](supervisor/windows/README.md#build-from-source-on-windows).
+Bring your own authorized firmware and any required firmware-specific inputs;
+they are not bundled.
+
+For a fresh Nudl download, choose **Build from update folder** and select the
+folder containing the downloaded files, such as `EV6`. Supply the authorized
+package key/IV and choose a new output image. The builder preserves the
+download, checks the completed image, and selects it for you to start.
+
+If you already have a combined raw/qcow2 eMMC image, use **Open existing image**
+instead. An update archive or standalone Android partition is not a combined
+image. The head-unit display opens in a separate QEMU window. Guest writes go
+to a separate overlay. **Stop** or closing the launcher stops QEMU without
+shutting down Android; a forced stop may lose disk changes.
+**Settings & logs** exposes the runtime folder, optional R5 ROM and OTP seed,
+**Enable sound**, and **Use Kia EV6 hardware profile (US)**. Both options default
+off; sound uses Windows output only. Stop the emulator to change them; saved
+choices apply on the next start, with no image rebuild.
+
+The EV6 profile enables **NAV** in the main action row. Each click queues one
+physical MICOM NAV press and release. It does not launch an Android activity
+or provide map support. For
+NEMESIS's shortcut, NEMESIS must already be installed: click **NAV** three
+times about 0.5 seconds apart after Android is ready. Stock Nudl firmware
+does not include NEMESIS. “Queued” confirms transport acceptance, not guest
+handling; see the [Windows guide](supervisor/windows/README.md#ev6-profile-and-physical-nav).
+
+The Windows launcher targets compatible firmware configurations, not full
+Android support or the full macOS/Linux supervisor controls. Stock Map/Nav
+is unsupported and has not been validated. The diagnostic MICOM peer does
+not establish real vehicle behavior.
 
 ## MICOM integration
 
@@ -126,6 +165,7 @@ against a VM or disk you want to preserve.
 - [macOS app](supervisor/macOS/README.md)
 - [Shared VM supervisor and MCP setup](docs/SUPERVISOR-MCP.md)
 - [Linux supervisor](supervisor/linux/README.md)
+- [Windows launcher and runtime](supervisor/windows/README.md)
 - [Writable host-folder USB storage](docs/HOST-FOLDER-USB.md)
 - [MICOM companion](runtime/micom/README.md)
 - [Hardware notes](docs/platform/README.md)

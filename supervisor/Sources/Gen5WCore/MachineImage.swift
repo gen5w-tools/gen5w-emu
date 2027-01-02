@@ -1,5 +1,8 @@
 import Foundation
 import Gen5WControl
+#if os(Windows)
+import WinSDK
+#endif
 
 public struct MachineImageInfo: Decodable {
     public let format: String
@@ -28,7 +31,7 @@ public struct MachineImageInfo: Decodable {
         case formatSpecific = "format-specific"
     }
     public func validateStandalone() throws {
-        guard ["raw", "qcow2"].contains(format), backingFilename == nil,
+        guard ["raw", "qcow2"].contains(format), backingFilename == nil, fullBackingFilename == nil,
               formatSpecific?.data.dataFile == nil, externalDataFile != true else {
             throw Failure("Expected a self-contained raw or qcow2 combined eMMC image.")
         }
@@ -55,6 +58,28 @@ public enum MachineImage {
         guard data.count == 65_536 else { throw Failure("The OTP seed must be 64 KiB.") }
         let stage = destination.deletingLastPathComponent().appendingPathComponent(".otp-" + UUID().uuidString)
         let fm = FileManager.default
+        #if os(Windows)
+        let handle = try HostTools.withPrivateSecurity(directory: false) { attributes in
+            try HostTools.withWindowsPath(stage) {
+                let file = CreateFileW($0, DWORD(GENERIC_WRITE), 0, attributes, DWORD(CREATE_NEW),
+                                       DWORD(FILE_ATTRIBUTE_NORMAL), nil)
+                guard file != INVALID_HANDLE_VALUE else {
+                    throw Failure("Could not stage the OTP state (Win32 \(GetLastError())).")
+                }
+                return file
+            }
+        }
+        defer { try? fm.removeItem(at: stage) }
+        do {
+            defer { CloseHandle(handle) }
+            var written: DWORD = 0
+            guard data.withUnsafeBytes({ WriteFile(handle, $0.baseAddress, DWORD($0.count), &written, nil) }),
+                  written == DWORD(data.count), FlushFileBuffers(handle) else {
+                throw Failure("Could not write the staged OTP state (Win32 \(GetLastError())).")
+            }
+        }
+        try HostTools.publish(stage, to: destination, replace: replace)
+        #else
         defer { try? fm.removeItem(at: stage) }
         guard fm.createFile(atPath: stage.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
             throw Failure("Could not stage the OTP state.")
@@ -64,6 +89,7 @@ public enum MachineImage {
         } else {
             try fm.linkItem(at: stage, to: destination)
         }
+        #endif
     }
 
     // The combined QEMU convention is boot0, boot1, then the complete GPT
@@ -202,7 +228,8 @@ public enum MachineImage {
         if !fm.fileExists(atPath: overlay.path) {
             let stage = overlay.deletingLastPathComponent().appendingPathComponent(".gen5w-\(UUID().uuidString).qcow2")
             defer { try? fm.removeItem(at: stage) }
-            _ = try run(tool, ["create", "-f", "qcow2", "-F", info.format, "-b", relativeBacking ? HostTools.relativePath(backing, from: overlay.deletingLastPathComponent()) : backing.path, stage.path])
+            let backingPath = relativeBacking ? HostTools.relativePath(backing, from: overlay.deletingLastPathComponent()) : HostTools.path(backing)
+            _ = try run(tool, ["create", "-f", "qcow2", "-F", info.format, "-b", backingPath, HostTools.path(stage)])
             // Materialize every mirror before first boot. Thereafter all regions
             // are independent qcow2 state and all writes remain in this VM.
             // Locations come from the base image GPT so resized partition
@@ -213,14 +240,27 @@ public enum MachineImage {
                                sourceOffset: region.source, destination: stage,
                                destinationOffset: region.destination, count: region.count)
             }
+            #if os(Windows)
+            try HostTools.publish(stage, to: overlay)
+            #else
             try fm.moveItem(at: stage, to: overlay)
+            #endif
             return
         }
 
         let overlayInfo = try inspect(tool, overlay.resolvingSymlinksInPath())
+        #if os(Windows)
+        let recordedBacking = overlayInfo.fullBackingFilename.flatMap { path in
+            HostTools.isWindowsDrivePath(path) ? URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath() : nil
+        }
+        let matchesBacking = recordedBacking == backing.standardizedFileURL.resolvingSymlinksInPath()
+        #else
+        let matchesBacking = overlayInfo.fullBackingFilename.map {
+            URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath()
+        } == backing
+        #endif
         guard overlayInfo.format == "qcow2", overlayInfo.virtualSize == info.virtualSize,
-              overlayInfo.backingFilenameFormat == info.format,
-              overlayInfo.fullBackingFilename.map({ URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath() }) == backing,
+              overlayInfo.backingFilenameFormat == info.format, matchesBacking,
               overlayInfo.formatSpecific?.data.dataFile == nil, overlayInfo.externalDataFile != true else {
             throw Failure("The existing overlay is not a standalone qcow2 overlay of the selected eMMC machine image. Choose a new path or the matching base.")
         }
@@ -238,7 +278,7 @@ public enum MachineImage {
         // Raw images have no allocation map, so their mirror regions are
         // always materialized in the writable overlay.
         guard format == "qcow2" else { return false }
-        let entries = try JSONDecoder().decode([MapEntry].self, from: run(tool, ["map", "--output=json", backing.path]))
+        let entries = try JSONDecoder().decode([MapEntry].self, from: run(tool, ["map", "--output=json", HostTools.path(backing)]))
         let start = UInt64(region.destination), end = start + UInt64(region.count)
         return entries.contains { entry in
             entry.data && entry.start < end && entry.start + entry.length > start
@@ -246,7 +286,7 @@ public enum MachineImage {
     }
 
     public static func inspect(_ tool: URL, _ disk: URL) throws -> MachineImageInfo {
-        try JSONDecoder().decode(MachineImageInfo.self, from: run(tool, ["info", "--output=json", disk.path]))
+        try JSONDecoder().decode(MachineImageInfo.self, from: run(tool, ["info", "--output=json", HostTools.path(disk)]))
     }
 
     private static func readRegion(_ tool: URL, source: URL, sourceFormat: String,
@@ -273,27 +313,30 @@ public enum MachineImage {
     }
 
     static func imageOptions(_ url: URL, format: String, offset: Int, count: Int) -> String {
-        let escaped = url.path.replacingOccurrences(of: ",", with: ",,")
+        let escaped = HostTools.path(url).replacingOccurrences(of: ",", with: ",,")
         return "driver=raw,offset=\(offset),size=\(count),file.driver=\(format),file.file.driver=file,file.file.filename=\(escaped)"
     }
 
     public static func run(_ tool: URL, _ args: [String], environment: [String: String]? = nil) throws -> Data {
-        guard FileManager.default.isExecutableFile(atPath: tool.path) else {
-            throw Failure("Required executable is missing at \(tool.path).")
-        }
+        let executable = try HostTools.requireExecutable(tool)
         let process = Process()
         let pipe = Pipe()
-        process.executableURL = tool
+        process.executableURL = executable
         process.arguments = args
         process.environment = environment
         process.standardOutput = pipe
         process.standardError = pipe
+        #if os(Windows)
+        // Passing a real FileHandle lets Foundation mark it inheritable for CreateProcessW.
+        process.standardInput = try FileHandle(forReadingFrom: URL(fileURLWithPath: "NUL", isDirectory: false))
+        #else
         process.standardInput = FileHandle.nullDevice
+        #endif
         try process.run()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let data = try pipe.fileHandleForReading.readToEnd() ?? Data()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            throw Failure("\(tool.lastPathComponent): \(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))")
+            throw Failure("\(executable.lastPathComponent): \(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))")
         }
         return data
     }
